@@ -57,6 +57,7 @@
   };
 
   const MARKET_PAGE = 24;      // cards drawn per batch
+  const FAST_POLL_MS = 300;    // while a command is in flight, check this often
   const PREVIEW_BATCH = 24;    // thumbnails asked for in one go
   const PREVIEW_RETRY_MS = 60000;
   let marketVisible = MARKET_PAGE;
@@ -154,6 +155,9 @@
         : action === "delete" ? "正在删除…"
         : action === "update" ? "正在保存…"
         : "正在切换…");
+      // Don't wait out the current idle 2 s timer -- start checking at once and
+      // switch to the fast cadence until this command lands.
+      wakePoller();
     } catch (error) {
       pending = null;
       render();
@@ -585,9 +589,31 @@
     saveEdit();
   });
 
+  // Poll with a self-scheduling timer so the interval can follow the work: a
+  // fixed 2 s cadence made every click feel slow -- the worker might finish in
+  // under a second, but the page sat on its hands until the next 2 s tick.
+  // While a command is in flight we check every 300 ms; idle returns to 2 s.
+  let polling = false;
+  let pollWake = null;             // resolves the current wait to poll at once
+  async function runPoll() {
+    if (polling) return;
+    polling = true;
+    try { await poll(); } catch {} finally { polling = false; }
+  }
+  async function scheduleNextPoll() {
+    const delay = pending ? FAST_POLL_MS : POLL_MS;
+    await new Promise((r) => {
+      pollWake = r;
+      setTimeout(() => { if (pollWake === r) pollWake = null; r(); }, delay);
+    });
+    await runPoll();
+    scheduleNextPoll();
+  }
+  /** Kick the poller right now (e.g. just after sending a command). */
+  function wakePoller() { if (pollWake) { const w = pollWake; pollWake = null; w(); } }
   (async () => {
     try { await magpie.ready; } catch {}
-    await poll();
-    setInterval(poll, POLL_MS);
+    await runPoll();
+    scheduleNextPoll();
   })();
 })();

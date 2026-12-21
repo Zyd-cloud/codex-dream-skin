@@ -123,17 +123,74 @@ function Get-BrowserId {
   return $null
 }
 
+function Get-CodexPackage {
+  # Resolve the installed Store package every time. The identity cached in
+  # state.json points at the version that was current when the skin was first
+  # set up; Codex updates itself in the background, so that path is usually
+  # gone by the time we need it. Listing WindowsApps directly does not help:
+  # the folder is ACL-restricted and enumeration throws Access denied for a
+  # non-elevated process. Get-AppxPackage is the supported way, no elevation.
+  try {
+    $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop |
+      Sort-Object Version -Descending |
+      Select-Object -First 1
+    if ($package -and $package.InstallLocation) {
+      $exe = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
+      if (Test-Path -LiteralPath $exe -PathType Leaf) {
+        return [pscustomobject]@{
+          Executable       = $exe
+          PackageRoot      = "$($package.InstallLocation)"
+          PackageFullName  = "$($package.PackageFullName)"
+          PackageFamilyName = "$($package.PackageFamilyName)"
+          Version          = "$($package.Version)"
+        }
+      }
+    }
+  } catch {}
+  return $null
+}
+
 function Get-CodexExe {
+  $package = Get-CodexPackage
+  if ($package) { return $package.Executable }
+
+  # Last resort: accept the cached path only if it still exists. A package
+  # registered but not yet laid down on disk is better handled by waiting for
+  # the next tick than by handing a dead path to Start-Process.
   $state = Get-State
   if ($state -and $state.codexExe -and (Test-Path -LiteralPath $state.codexExe -PathType Leaf)) {
     return $state.codexExe
   }
-  $candidates = Get-ChildItem 'C:\Program Files\WindowsApps' -Directory -Filter 'OpenAI.Codex_*' -ErrorAction SilentlyContinue
-  foreach ($candidate in $candidates) {
-    $exe = Join-Path $candidate.FullName 'app\ChatGPT.exe'
-    if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
-  }
   return $null
+}
+
+# Codex updates itself without telling us. Nothing else rewrites the codex*
+# fields in state.json, so after every upgrade they kept pointing at a version
+# that no longer existed -- browserId too. Any future logic that trusts the
+# cached identity would break the same way the launcher did. Keep it current on
+# every supervise tick; browserId is intentionally NOT touched here because it
+# belongs to the live CDP endpoint and is already verified elsewhere.
+function Sync-CodexIdentity {
+  $package = Get-CodexPackage
+  if (-not $package) { return }
+  $state = Get-State
+  if (-not $state) { return }
+  if ("$($state.codexVersion)" -eq $package.Version -and
+      "$($state.codexExe)" -ieq $package.Executable) { return }
+
+  try {
+    $previousVersion = "$($state.codexVersion)"
+    $state.codexExe = $package.Executable
+    $state.codexPackageRoot = $package.PackageRoot
+    $state.codexPackageFullName = $package.PackageFullName
+    $state.codexPackageFamilyName = $package.PackageFamilyName
+    $state.codexVersion = $package.Version
+    $text = $state | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($stateFile, $text, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Log ("state.json: refreshed Codex identity to {0} (was {1})" -f $package.Version, $previousVersion)
+  } catch {
+    Write-Log "could not refresh Codex identity in state.json: $($_.Exception.Message)"
+  }
 }
 
 function Resolve-Node {
@@ -192,6 +249,11 @@ $mutex = New-Object System.Threading.Mutex($false, $mutexName)
 if (-not $mutex.WaitOne(0)) { exit 0 }
 try {
 
+# Keep the cached Codex identity current before any early exit: Codex updates
+# itself in the background, and everything that trusts state.json must see the
+# version that is actually installed, not the one from first setup.
+Sync-CodexIdentity
+
 if ((Test-InjectorRunning) -and (Test-InjectorIdentityCurrent)) { exit 0 }
 
 if (-not (Test-Path -LiteralPath $injector -PathType Leaf)) {
@@ -232,6 +294,15 @@ if (-not (Test-PortUp)) {
     exit 0
   }
 
+  # A relaunch that failed (Codex refused CDP, port stayed down) must not be
+  # retried every 90 s: that would close the user's Codex over and over. Back
+  # off to the cooldown window after each attempt.
+  if (Test-RelaunchCooling) {
+    Write-Log ("relaunch on cooldown for {0} more min after a recent attempt" -f $relaunchCooldownMinutes)
+    exit 0
+  }
+  Set-RelaunchCooldown
+
   # Long enough absent: bring Codex back, with the CDP flag the skin needs.
   try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
   $exe = Get-CodexExe
@@ -263,9 +334,13 @@ if (-not (Test-PortUp)) {
     exit 0
   }
 } else {
-  # Codex is up: forget any absence timer.
+  # Codex is up: forget any absence timer and clear the relaunch cooldown, so a
+  # future genuine outage is not delayed by a stale backoff from this session.
   if (Test-Path -LiteralPath $absentSinceFile -PathType Leaf) {
     try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  if (Test-Path -LiteralPath $relaunchCooldownFile -PathType Leaf) {
+    try { Remove-Item -LiteralPath $relaunchCooldownFile -Force -ErrorAction SilentlyContinue } catch {}
   }
 }
 

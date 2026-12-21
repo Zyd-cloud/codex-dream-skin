@@ -52,39 +52,71 @@ function Write-LaunchLog {
 # Wait until no ChatGPT.exe is left. A Chromium app can take a few seconds to
 # release its profile lock, and starting inside that window is what failed.
 #
-# But a Codex that already has a visible window is not "still exiting" -- it is
-# simply already open, and the click should raise it instead of waiting 30s.
+# A Codex that already has a visible window is only left alone if it is the one
+# we need: running WITH our CDP port. Raising a plain Codex (started from the
+# Start menu, no --remote-debugging-port) and stopping here left the skin
+# permanently unattached -- there is no endpoint for the injector to connect
+# to. In that case we close the plain Codex first and start a CDP-enabled one.
 Add-Type -Namespace Win32Window -Name Api -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 '@ -ErrorAction SilentlyContinue
 
-function Show-ExistingCodex {
+function Get-CodexMainWindow {
   foreach ($p in (Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue)) {
-    if ($p.MainWindowHandle -ne 0) {
-      [Win32Window.Api]::ShowWindow($p.MainWindowHandle, 9) | Out-Null   # SW_RESTORE
-      [Win32Window.Api]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-      return $true
-    }
+    if ($p.MainWindowHandle -ne 0) { return $p }
   }
-  return $false
+  return $null
 }
 
-if (Show-ExistingCodex) {
-  Write-LaunchLog "Codex already has a window; raised it and stopped"
-  exit 0
+function Test-CodexHasCdp {
+  # Any ChatGPT.exe carrying our debugging port means the skin can attach.
+  $main = Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*remote-debugging-port=$Port*" }
+  return [bool]$main
+}
+
+$closingCodex = $false
+$existingWindow = Get-CodexMainWindow
+if ($existingWindow) {
+  if (Test-CodexHasCdp) {
+    [Win32Window.Api]::ShowWindow($existingWindow.MainWindowHandle, 9) | Out-Null   # SW_RESTORE
+    [Win32Window.Api]::SetForegroundWindow($existingWindow.MainWindowHandle) | Out-Null
+    Write-LaunchLog "Codex already running with CDP on $Port; raised it and stopped"
+    exit 0
+  }
+  # Plain Codex with no debugging port: close it gracefully so the skin can be
+  # applied. Ask the window to close first (WM_CLOSE via CloseMainWindow), which
+  # lets Codex save state; force only as a last resort.
+  Write-LaunchLog "Codex is running without CDP; closing it to relaunch with debugging on $Port"
+  $closingCodex = $true
+  try { $existingWindow.CloseMainWindow() | Out-Null } catch {}
 }
 
 $waitSeconds = 30
 $waitStart = Get-Date
 $deadline = $waitStart.AddSeconds($waitSeconds)
 $loggedWait = $false
+$graceDeadline = $waitStart.AddSeconds(8)
 while ((Get-Date) -lt $deadline) {
   $procs = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
   if ($procs.Count -eq 0) { break }
   if (-not $loggedWait) {
     Write-LaunchLog "previous Codex still exiting ($($procs.Count) processes, no window yet); waiting"
     $loggedWait = $true
+  }
+  # Re-ask politely during the grace period; after that, if WE are the ones who
+  # decided to close this plain Codex, stop being polite. Otherwise a window
+  # that ignores CloseMainWindow would leave the skin permanently unattached.
+  if ($closingCodex) {
+    if ((Get-Date) -lt $graceDeadline) {
+      try { $existingWindow.CloseMainWindow() | Out-Null } catch {}
+    } else {
+      foreach ($proc in $procs) {
+        try { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+      }
+      Write-LaunchLog "force-closed $($procs.Count) unresponsive Codex process(es)"
+    }
   }
   Start-Sleep -Milliseconds 400
 }
@@ -95,11 +127,22 @@ if ($loggedWait) {
 
 $stillRunning = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
 if ($stillRunning.Count -gt 0) {
-  # Something (the user, or the plugin's delayed relaunch) already has Codex up.
-  # Starting another instance would only fight it for the profile lock, so treat
-  # this click as "bring it to the front" and stop here.
-  Write-LaunchLog "Codex is already running after ${waitSeconds}s wait; not starting a second instance"
-  exit 0
+  if ($closingCodex) {
+    # Kill anything that survived the forced close so the new instance does not
+    # fight the old one for the profile lock.
+    foreach ($proc in $stillRunning) {
+      try { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    Start-Sleep -Milliseconds 800
+    $stillRunning = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
+  }
+  if ($stillRunning.Count -gt 0) {
+    # Something the user started is up and we did not decide to close it.
+    # Starting another instance would only fight it for the profile lock, so
+    # treat this as "bring it to the front" and stop here.
+    Write-LaunchLog "Codex is already running after ${waitSeconds}s wait; not starting a second instance"
+    exit 0
+  }
 }
 
 $exe = $null
@@ -121,13 +164,11 @@ if (-not $exe) {
 }
 
 if (-not $exe) {
+  # Log only, never a MessageBox: this launcher is called by the background
+  # supervisor on a timer, and a modal dialog would interrupt the user with no
+  # way for them to act on it (they did not click anything). The log is where
+  # this belongs.
   Write-LaunchLog "Codex executable not found"
-  Add-Type -AssemblyName System.Windows.Forms
-  [System.Windows.Forms.MessageBox]::Show(
-    "Codex (ChatGPT.exe) was not found.`nStart Codex once from the Start menu so Windows registers the package, then try again.",
-    'Codex',
-    'OK',
-    'Warning') | Out-Null
   exit 1
 }
 

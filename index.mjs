@@ -53,7 +53,7 @@ function workerIsRunning() {
     } catch {}
 
     const out = spawnSync("powershell.exe", [
-      "-NoProfile", "-NonInteractive", "-Command",
+      "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
       `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${info.pid}" -ErrorAction SilentlyContinue; if ($p -and $p.CommandLine -like '*worker.mjs*') { 'yes' } else { 'no' }`,
     ], { encoding: "utf8", timeout: 15000, windowsHide: true });
     return (out.stdout || "").trim() === "yes";

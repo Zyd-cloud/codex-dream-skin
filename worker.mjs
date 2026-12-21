@@ -48,6 +48,7 @@ const SUPERVISE_WATCHDOG_MS = 120_000;
 const HEARTBEAT_MS = 10_000;
 const COMMAND_POLL_MS = 1_500;
 const STATE_REFRESH_MS = 30_000;
+const MARKET_AUTO_REFRESH_MS = 6 * 60 * 60 * 1000;
 const BOOTSTRAP_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const CLAIM_STALE_MS = 90_000;
 const HEALTH_INTERVAL_MS =
@@ -332,7 +333,7 @@ function runPs(script, args, timeoutMs = 120000) {
   if (!fs.existsSync(bin)) return { ok: false, error: `missing helper: ${script}` };
   try {
     const out = spawnSync("powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bin, ...args],
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", bin, ...args],
       { encoding: "utf8", timeout: timeoutMs, windowsHide: true });
     const line = (out.stdout || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop();
     if (!line) return { ok: false, error: (out.stderr || "no output").trim().slice(0, 300) };
@@ -820,6 +821,47 @@ async function loadMarket() {
 }
 
 /**
+ * Refresh the market catalog in the background on a timer. The page can only
+ * read what is on disk, so without this the catalog was whatever it was the
+ * last time the user clicked 「加载市场」 -- new and updated themes were
+ * invisible until that manual click. This fetches metadata only and reuses the
+ * thumbnails already cached; new thumbnails are left for the page to request
+ * as cards come into view. Failures are silent (logged) so an offline moment
+ * never disturbs the user.
+ */
+async function autoRefreshMarket() {
+  try {
+    const { items } = await fetchCatalog();
+    if (!items.length) return;
+    const previous = new Map(loadMarketCache().map((e) => [String(e.id), e]));
+    let changed = 0;
+    const entries = items.map((item) => {
+      const before = previous.get(String(item.id));
+      if (!before || String(before.version || "") !== String(item.version || "")) changed += 1;
+      return toMarketEntry(item, new Set());
+    });
+    // Carry previews forward and mark installs from the live local library, so
+    // a reload never drops cached thumbnails or forgets an installed theme.
+    const local = control("list", [], 60000);
+    const localIds = new Set((local?.themes || []).map((t) => t.id));
+    for (const entry of entries) {
+      const before = previous.get(String(entry.id));
+      if (before?.preview && fs.existsSync(path.join(PREVIEW_DIR, before.preview))) {
+        entry.preview = before.preview;
+      }
+      entry.installed = localIds.has(entry.themeId);
+    }
+
+    marketCache = entries;
+    saveMarketCache();
+    publish({ id: "", ok: true, message: "", state: buildState() });
+    if (changed > 0) log(`market auto-refresh: ${changed} entry/entries changed`);
+  } catch (error) {
+    log(`market auto-refresh failed: ${error?.message ?? error}`);
+  }
+}
+
+/**
  * Fetch thumbnails for specific market entries — what the page asks for when
  * 「显示更多」 or a search reveals themes that were never on screen before.
  */
@@ -1007,7 +1049,7 @@ async function commandLoop() {
 function workerPidAlive(pid) {
   try {
     const out = spawnSync("powershell.exe", [
-      "-NoProfile", "-NonInteractive", "-Command",
+      "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
       `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p -and $p.CommandLine -like '*worker.mjs*') { 'yes' } else { 'no' }`,
     ], { encoding: "utf8", timeout: 15000, windowsHide: true });
     return (out.stdout || "").trim() === "yes";
@@ -1132,8 +1174,26 @@ process.on("exit", releaseWorkerSlot);
 
 log(`worker started (pid ${process.pid})`);
 
+// Start the detached watchdog once we own the slot. It outlives this process
+// and revives us if we die between magpie host loads (the host only re-checks
+// us when the plugin page is used, which could be hours). It is idempotent: a
+// named mutex in the script keeps a single guardian even if two workers race.
+function startGuardian() {
+  const script = path.join(ENGINE, "scripts", "guard-worker.ps1");
+  if (!fs.existsSync(script)) return;
+  try {
+    spawn("powershell.exe", [
+      "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+      "-File", script, "-StateRoot", STATE_ROOT,
+    ], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+  } catch (error) {
+    log(`guardian failed: ${error?.message ?? error}`);
+  }
+}
+
 pruneInjectorArchives();
-syncEngine();
+syncEngine();   // deploys guard-worker.ps1 into ENGINE before we launch it
+startGuardian();
 bootstrap();
 pruneIfDue();
 supervise();
@@ -1146,6 +1206,10 @@ setInterval(() => { commandLoop(); }, COMMAND_POLL_MS);
 setInterval(() => { pruneIfDue(); }, 30 * 60 * 1000);
 setInterval(() => { touchWorkerSlot(); }, HEARTBEAT_MS);
 setInterval(() => { healthTick(); }, HEALTH_INTERVAL_MS);
+// Keep the community catalog fresh without a manual click. First run is delayed
+// so startup stays fast; after that it runs on its own quiet cadence.
+setTimeout(() => { autoRefreshMarket(); }, 60_000);
+setInterval(() => { autoRefreshMarket(); }, MARKET_AUTO_REFRESH_MS);
 
 const initialState = buildState();
 publish({ id: "", ok: true, message: "", state: initialState });

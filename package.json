@@ -1,7 +1,7 @@
 {
   "name": "codex-dream-skin",
-  "version": "1.0.0",
-  "description": "Wallpaper themes for Codex, as a magpie plugin: bootstraps a skin engine, keeps it attached, and manages themes — local and from the dreamskin.cc community market — from a page inside magpie.",
+  "version": "1.1.0",
+  "description": "Wallpaper themes for Codex as a Magpie plugin, with a managed theme page, community market, and automatic skin engine setup.",
   "license": "AGPL-3.0-only",
   "type": "module",
   "main": "./index.mjs",
@@ -43,6 +43,9 @@
     "permissions": [],
     "options": {
       "request": {}
-    }
+    },
+    "name": "Codex Dream Skin",
+    "summary": "Codex 壁纸皮肤引擎，内置主题与社区市场；在 magpie 中直接管理。",
+    "icon": "page/icon.svg"
   }
 }
