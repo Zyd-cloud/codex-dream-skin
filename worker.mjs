@@ -310,10 +310,16 @@ function ensurePreviews(themes) {
 function readOptions() {
   try {
     const doc = JSON.parse(fs.readFileSync(PLUGINS_JSON, "utf8"));
-    const self = path.resolve(ROOT).toLowerCase();
     const entry = (Array.isArray(doc.plugins) ? doc.plugins : []).find((p) => {
       if (!p || typeof p.spec !== "string") return false;
-      try { return path.resolve(p.spec).toLowerCase() === self; } catch { return false; }
+      // A github: spec is installed under node_modules by package name, so its
+      // resolved path never equals ROOT. The old path-only match made the
+      // installed worker read {} forever: every switch request was invisible.
+      if (/^github:/i.test(p.spec)) {
+        const specName = path.basename(p.spec).toLowerCase().replace(/#.*$/, "");
+        return specName === path.basename(ROOT).toLowerCase();
+      }
+      try { return path.resolve(p.spec).toLowerCase() === path.resolve(ROOT).toLowerCase(); } catch { return false; }
     });
     return (entry && typeof entry.options === "object" && entry.options) || {};
   } catch {
@@ -749,8 +755,13 @@ function toMarketEntry(item, localIds) {
  * to be sitting in its own folder first.
  */
 async function downloadThumbnails(queue) {
+  log(`thumbnail diagnostics: start queue=${queue.length}`);
   let index = 0;
   let added = 0;
+  let ok = 0;
+  let nonImage = 0;
+  let invalid = 0;
+  let failed = 0;
   const runner = async () => {
     while (index < queue.length) {
       const entry = queue[index++];
@@ -759,27 +770,35 @@ async function downloadThumbnails(queue) {
           `${COMMUNITY_API}/v1/themes/${entry.id}/preview/thumbnail`,
           { signal: AbortSignal.timeout(20000) },
         );
-        if (!res.ok) continue;
+        if (!res.ok) { failed += 1; continue; }
         // A CDN error page is often well over 512 bytes, and writing one as a
         // .jpg would produce a corrupt preview that then "exists" forever — the
         // entry is only retried while it has no preview at all.
         const type = (res.headers.get("content-type") || "").toLowerCase();
-        if (!type.startsWith("image/")) continue;
+        if (!type.startsWith("image/")) { nonImage += 1; continue; }
         const bytes = Buffer.from(await res.arrayBuffer());
-        if (bytes.length < 512) continue;
+        if (bytes.length < 512) { invalid += 1; continue; }
         // JPEG magic: catches an HTML body served with an image content type.
-        if (bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) continue;
+        if (bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) {
+          invalid += 1;
+          continue;
+        }
+        ok += 1;
         const name = thumbnailName(entry.themeId || entry.id);
         fs.mkdirSync(PREVIEW_DIR, { recursive: true });
         fs.writeFileSync(path.join(PREVIEW_DIR, name), bytes);
         entry.preview = name;
         added += 1;
       } catch {
+        failed += 1;
         // a missing thumbnail is not worth failing anything over
       }
     }
   };
   await Promise.all(Array.from({ length: THUMBNAIL_CONCURRENCY }, runner));
+  if (queue.length > 0 && added === 0) {
+    log(`thumbnail diagnostics: ok=${ok} http/failed=${failed} non-image=${nonImage} invalid=${invalid}`);
+  }
   return added;
 }
 
@@ -875,11 +894,18 @@ async function fetchThumbnailsFor(ids) {
   if (!entries.length) return { ok: false, error: "市场目录尚未载入" };
 
   const queue = entries.filter((e) => wanted.has(String(e.id)) && !e.preview);
-  if (!queue.length) return { ok: true, message: "预览已就绪" };
+  if (!queue.length) {
+    const ready = entries.filter((e) => wanted.has(String(e.id)) && e.preview).length;
+    return { ok: ready > 0, message: ready > 0 ? "预览已就绪" : "预览图下载失败" };
+  }
 
   const added = await downloadThumbnails(queue);
   saveMarketCache();
-  log(`market: ${added}/${queue.length} requested thumbnails fetched`);
+  const ready = entries.filter((e) => wanted.has(String(e.id)) && e.preview).length;
+  log(`market: ${added}/${queue.length} requested thumbnails fetched (ready=${ready})`);
+  if (added > 0) {
+    publish({ id: "", ok: true, message: "", state: buildState() });
+  }
   return added > 0
     ? { ok: true, message: `已加载 ${added} 张预览` }
     : { ok: false, error: "预览图下载失败" };

@@ -31,10 +31,6 @@ const PLUGINS_JSON = process.env.CODEX_DREAM_SKIN_PLUGINS_JSON || path.join(
   "plugins.json",
 );
 
-// The worker touches worker.pid every 10 s. A lock file younger than this counts
-// as proof of life, so the common path costs a stat instead of a PowerShell run.
-const HEARTBEAT_FRESH_MS = 30_000;
-
 function log(message) {
   try {
     fs.mkdirSync(STATE_ROOT, { recursive: true });
@@ -47,10 +43,6 @@ function workerIsRunning() {
   try {
     const info = JSON.parse(fs.readFileSync(PID_FILE, "utf8"));
     if (!info || !Number.isInteger(info.pid)) return false;
-
-    try {
-      if (Date.now() - fs.statSync(PID_FILE).mtimeMs < HEARTBEAT_FRESH_MS) return true;
-    } catch {}
 
     const out = spawnSync("powershell.exe", [
       "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
