@@ -338,8 +338,14 @@ function ConvertTo-DreamSkinCodexInstall {
     $applications = @($Manifest.Package.Applications.Application | Where-Object {
       "$($_.Executable)".Replace('/', '\') -ieq 'app\ChatGPT.exe'
     })
-    if ($applications.Count -ne 1) { return $null }
-    $applicationId = "$($applications[0].Id)"
+    if ($applications.Count -eq 0) { return $null }
+    # Codex 26.1215 added a second executable entry (Skydive). Require exactly
+    # one App entry, prefer it, and accept the first remaining entry on older
+    # packages. Rejecting every multi-entry manifest made every later version
+    # look uninstalled, so bootstrap and relaunch silently stopped working.
+    $primary = @($applications | Where-Object { "$($_.Id)" -ieq 'App' })
+    if ($primary.Count -gt 0) { $applicationId = "$($primary[0].Id)" }
+    else { $applicationId = "$($applications[0].Id)" }
   } catch {
     return $null
   }

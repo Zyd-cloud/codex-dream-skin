@@ -67,6 +67,20 @@ function Test-InjectorRunning {
   return [bool](Get-InjectorProcess)
 }
 
+# A Codex update can leave the old browser identity on our CDP port while the
+# new package is still starting. That is not a running injector: treat it as a
+# pending identity and keep supervising until the port answers, instead of
+# declaring "no CDP browser id" and going to sleep for another 15 seconds.
+function Get-BrowserIdWithRetry {
+  param([int]$Attempts = 6)
+  for ($i = 0; $i -lt $Attempts; $i += 1) {
+    $id = Get-BrowserId
+    if ($id) { return $id }
+    if ($i -lt $Attempts - 1) { Start-Sleep -Milliseconds 500 }
+  }
+  return $null
+}
+
 # The injector is pinned to one browser id with --browser-id. Codex mints a new
 # one on every launch, so a surviving injector can end up watching a browser
 # that no longer exists. Its own re-anchor path handles that, but it can also
@@ -352,7 +366,7 @@ if ((Test-InjectorRunning) -and -not (Test-InjectorIdentityCurrent)) {
 }
 
 # Step 2: start the injector against that browser id.
-$browserId = Get-BrowserId
+$browserId = Get-BrowserIdWithRetry
 if (-not $browserId) {
   Write-Log "no CDP browser id available yet; waiting for the next tick"
   exit 0
