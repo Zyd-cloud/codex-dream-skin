@@ -106,6 +106,25 @@ async function evaluate(send, expression) {
   return value ? JSON.parse(value) : null;
 }
 
+/**
+ * Poll until the expression satisfies the predicate.
+ *
+ * The page asks for thumbnails after a quiet period, and the tests run a
+ * headless browser next to a real Codex instance. A fixed sleep is either
+ * too short when the machine is busy or needlessly long when it is not, so
+ * wait for the thing instead of for the clock.
+ */
+async function waitFor(send, expression, predicate, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let value = null;
+  while (Date.now() < deadline) {
+    value = await evaluate(send, expression);
+    if (predicate(value)) return value;
+    await sleep(200);
+  }
+  return value;
+}
+
 let failures = 0;
 const check = (label, ok, extra = "") => {
   console.log(`  ${ok ? "PASS" : "FAIL"}  ${label}${extra ? "  " + extra : ""}`);
@@ -142,7 +161,7 @@ try {
   const cards1 = await evaluate(send, `document.querySelectorAll('#market .card').length`);
   check("首屏显示 24 张市场卡片", cards1 === 24, String(cards1));
 
-  const call1 = await evaluate(send, thumbCalls);
+  const call1 = await waitFor(send, thumbCalls, (v) => v?.length >= 1, 10000);
   check("首屏发出了一次 preview 请求", call1?.length === 1, `${call1?.length} 次`);
   check("请求覆盖了首屏 24 个", call1?.[0]?.ids?.length === 24, JSON.stringify(call1?.[0]?.ids?.length));
   check("请求的 id 就是首屏那些",
@@ -160,12 +179,12 @@ try {
 
   // --- 3. 「显示更多」asks for the rest ----------------------------------
   await evaluate(send, `document.getElementById('btn-more').click()`);
-  await sleep(900);
-  const cards2 = await evaluate(send, `document.querySelectorAll('#market .card').length`);
+  const cards2 = await waitFor(send, `document.querySelectorAll('#market .card').length`,
+    (v) => v === 48, 8000);
   check("显示更多后 48 张", cards2 === 48, String(cards2));
 
-  await sleep(4500);   // past the page's 4 s quiet-request cooldown
-  const call2 = await evaluate(send, thumbCalls);
+  // The page waits out a 4 s quiet-request cooldown before asking again.
+  const call2 = await waitFor(send, thumbCalls, (v) => v?.length >= 2, 20000);
   check("显示更多后又发了一次请求", call2?.length === 2, `${call2?.length} 次`);
   const second = call2?.[1]?.ids || [];
   check("第二次只请求新露出的 24 个", second.length === 24, JSON.stringify(second.length));
@@ -178,8 +197,8 @@ try {
     fs.writeFileSync(path.join(WORK, "previews", name), "x");
   }
   writeState({ id: "", ok: true, message: "", state: marketState(24) });
-  await sleep(2600);
-  const imgs = await evaluate(send, `document.querySelectorAll('#market .card .shot img').length`);
+  const imgs = await waitFor(send, `document.querySelectorAll('#market .card .shot img').length`,
+    (v) => v === 24, 15000);
   check("预览到达后出现图片", imgs === 24, `${imgs} 张`);
   const hint = await evaluate(send, `document.getElementById('market-hint').textContent`);
   check("提示里还剩 6 张待加载", String(hint).includes("6"), String(hint));
@@ -193,8 +212,7 @@ try {
     el.value = '主题 5';
     el.dispatchEvent(new Event('input'));
   })()`);
-  await sleep(4600);
-  const afterSearch = await evaluate(send, thumbCalls);
+  const afterSearch = await waitFor(send, thumbCalls, (v) => v?.length > beforeSearch, 20000);
   check("搜索后请求了新露出的条目", afterSearch.length > beforeSearch,
     `${beforeSearch} → ${afterSearch.length}`);
   const searched = afterSearch[afterSearch.length - 1]?.ids || [];

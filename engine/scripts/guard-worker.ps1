@@ -7,15 +7,20 @@
 # plugin again -- sometimes for hours. This watchdog closes that gap.
 #
 # It is launched DETACHED by the worker after the worker wins its lock, so it
-# outlives the worker. It only ever acts when the worker is genuinely gone:
-# both the heartbeat age AND the process liveness are checked, and the worker's
-# own atomic lock (claimWorkerSlot) makes an accidental double start harmless.
+# outlives the worker. It revives a worker only when the process is genuinely
+# gone. A worker that is alive but quiet is busy -- a long PowerShell call
+# blocks its event loop, so the heartbeat cannot beat while it works -- and
+# for that case the guardian beats for it instead of starting a second one.
+# The worker's own atomic lock (claimWorkerSlot) makes an accidental double
+# start harmless anyway.
 #
 # It is deliberately quiet on the healthy path -- no log writes when all is
 # well, only when it actually revives a dead worker or hits an error.
 
 param(
   [int]$IntervalSeconds = 20,
+  # How long the lock file may go without a beat before the guardian beats it
+  # for the worker.
   [int]$StaleSeconds = 75,
   [string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin')
 )
