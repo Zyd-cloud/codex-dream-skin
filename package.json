@@ -9,6 +9,7 @@
     "index.mjs",
     "worker.mjs",
     "psenv.mjs",
+    "proclive.mjs",
     "engine",
     "launcher",
     "themes",

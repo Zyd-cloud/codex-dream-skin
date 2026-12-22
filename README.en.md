@@ -211,13 +211,15 @@ Most users do not need to change this port. If another program occupies `9335`, 
 ```text
 index.mjs                 Magpie plugin entry; starts the background worker
 worker.mjs                Long-lived process for bootstrap, supervision, commands, state, and health checks
+psenv.mjs                 Picks the PowerShell module path for child processes
+proclive.mjs              Liveness checks for the worker lock
 page/                     Management page
 engine/assets/            Rendering assets
 engine/scripts/           Injector, control, bootstrap, supervision, and Codex watcher scripts
 launcher/                 Codex launcher and console-free wrapper
 themes/                   Bundled themes
 docs/screenshot.png       README screenshot
-tests/                    Headless browser tests
+tests/                    Headless browser tests and engine regression tests
 ```
 
 The page runs in a sandboxed Magpie iframe. It has no network and no Magpie API and communicates through `state.js` for reads and `options.request` for writes. Long-running work lives in `worker.mjs`, so Magpie rebuilding the plugin host does not interrupt theme changes or injector recovery.

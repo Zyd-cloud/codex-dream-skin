@@ -15,6 +15,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { desktopModulePath } from "./psenv.mjs";
+import { clearLockFile, resolveLockState } from "./proclive.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WORKER = path.join(ROOT, "worker.mjs");
@@ -26,6 +27,12 @@ const STATE_ROOT =
   || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "CodexDreamSkin");
 const PID_FILE = path.join(STATE_ROOT, "worker.pid");
 const LOG_FILE = path.join(STATE_ROOT, "plugin-autostart.log");
+// How long the lock file may go without a beat before it is worth asking the
+// process whether it is really gone.
+const LOCK_STALE_MS = 60_000;
+// Remember the last holder we complained about, so the log gets one line
+// instead of one per click.
+let lastForeignWorker = 0;
 const PLUGINS_JSON = process.env.CODEX_DREAM_SKIN_PLUGINS_JSON || path.join(
   process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
   "magpie",
@@ -41,44 +48,32 @@ function log(message) {
 
 /** True when a live worker already owns the plugin. */
 function workerIsRunning() {
-  let info = null;
-  try {
-    info = JSON.parse(fs.readFileSync(PID_FILE, "utf8"));
-  } catch {
-    return false;
+  const status = resolveLockState({
+    lockFile: PID_FILE,
+    expectedRoot: ROOT,
+    staleAfterMs: LOCK_STALE_MS,
+  });
+  switch (status.state) {
+    case "alive":
+      return true;
+    case "foreign":
+      // A worker from another copy of the plugin -- an older install, or a
+      // checkout the user ran by hand -- publishes its state into its own
+      // folder, so the page in this folder would never see an answer.
+      // Log it once per holder, not once per click.
+      if (lastForeignWorker !== status.pid) {
+        lastForeignWorker = status.pid;
+        log(`worker ${status.pid} serves ${status.root}, not this copy`);
+      }
+      return false;
+    case "dead":
+      // The worker is gone but its lock file is not. Clear it, so the next
+      // start does not have to fight a lock nobody holds.
+      clearLockFile(PID_FILE);
+      return false;
+    default:
+      return false;
   }
-  if (!info || !Number.isInteger(info.pid)) return false;
-
-  // A worker from another copy of the plugin -- an older install, or a
-  // checkout the user ran by hand -- publishes its state into its own folder,
-  // so the page in this folder would never see an answer. It does not count.
-  const holderRoot = info.root ? path.resolve(info.root).toLowerCase() : null;
-  if (holderRoot && holderRoot !== path.resolve(ROOT).toLowerCase()) {
-    log(`worker ${info.pid} serves ${info.root}, not this copy`);
-    return false;
-  }
-
-  // A signal-0 probe is instant, and a lock file whose worker was killed is
-  // the common case. No PowerShell start on every click in the page.
-  try {
-    process.kill(info.pid, 0);
-  } catch {
-    // The worker is gone but its lock file is not. Clear it, so the next
-    // start does not have to fight a lock nobody holds.
-    try { fs.rmSync(PID_FILE, { force: true }); } catch {}
-    return false;
-  }
-
-  // The worker beats every few seconds, so a lock file that has gone quiet
-  // while its process id still exists means the id was recycled by an
-  // unrelated program.
-  let age = Infinity;
-  try { age = Date.now() - fs.statSync(PID_FILE).mtimeMs; } catch {}
-  if (age > 60_000) {
-    try { fs.rmSync(PID_FILE, { force: true }); } catch {}
-    return false;
-  }
-  return true;
 }
 
 function startWorker() {

@@ -82,8 +82,18 @@ try {
 
     $age = (Get-Date) - (Get-Item -LiteralPath $pidFile).LastWriteTime
     $alive = Test-PidAlive -ProcessId ([int]$info.pid)
-    if (-not $alive -or $age.TotalSeconds -gt $StaleSeconds) {
+    if (-not $alive) {
       $revive = $true
+    } elseif ($age.TotalSeconds -gt $StaleSeconds) {
+      # The lock file went quiet, but the worker is still running. It is
+      # probably busy: the heartbeat is a timer, and a long PowerShell call
+      # blocks the worker's event loop, so it cannot beat while it works.
+      # Starting a second worker would not help -- the lock is still held --
+      # so beat for it instead and wait.
+      if ($age.TotalSeconds -gt 900) {
+        Write-Log "worker $($info.pid) has not beaten for $([int]$age.TotalSeconds)s but is alive"
+      }
+      try { (Get-Item -LiteralPath $pidFile).LastWriteTime = Get-Date } catch {}
     }
 
     if ($revive) {

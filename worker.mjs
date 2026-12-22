@@ -21,6 +21,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { applyDesktopModulePath } from "./psenv.mjs";
+import { isWorkerProcess, processExists, touchLockFile } from "./proclive.mjs";
 
 // Every PowerShell this worker starts inherits the module path of whatever
 // started it. Left alone, that can put the PowerShell 7 module folders in
@@ -345,6 +346,10 @@ function fetchJson(url, timeoutMs = 4000) {
 function runPs(script, args, timeoutMs = 120000) {
   const bin = path.join(ENGINE, "scripts", script);
   if (!fs.existsSync(bin)) return { ok: false, error: `missing helper: ${script}` };
+  // A spawnSync blocks the event loop, so the heartbeat cannot beat while it
+  // runs. Beat once up front: the lock file then goes quiet from the start
+  // of the call, not from whatever the last heartbeat happened to be.
+  touchLockFile(PID_FILE);
   try {
     const out = spawnSync("powershell.exe",
       ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", bin, ...args],
@@ -1087,26 +1092,11 @@ async function commandLoop() {
 // --- single instance --------------------------------------------------------
 
 function workerPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  // A signal-0 probe answers in microseconds. The lock file usually outlives
-  // its worker -- the process was killed, so the exit handler never ran -- and
-  // that case is now free instead of a PowerShell start per check.
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  try {
-    const out = spawnSync("powershell.exe", [
-      "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-      `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p -and $p.CommandLine -like '*worker.mjs*') { 'yes' } else { 'no' }`,
-    ], { encoding: "utf8", timeout: 15000, windowsHide: true });
-    return (out.stdout || "").trim() === "yes";
-  } catch {
-    // The probe itself failed while the process is demonstrably there. Assume
-    // the holder is alive rather than stealing the lock from it.
-    return true;
-  }
+  // The pid decides whether the process is there; the command line decides
+  // whether it is one of ours. A failed probe counts as alive, because the
+  // caller's next move is to take the lock away from somebody.
+  if (!processExists(pid)) return false;
+  return isWorkerProcess(pid);
 }
 
 /**
@@ -1236,6 +1226,13 @@ function pruneWorkerMarkers() {
   try {
     for (const name of fs.readdirSync(WORKER_DIR)) {
       if (!name.endsWith(".json")) continue;
+      // Never prune our own marker. A long PowerShell call blocks the event
+      // loop, so the heartbeat cannot beat while it runs, and the next sweep
+      // would otherwise find this marker quiet and report no worker at all.
+      if (name === `${process.pid}.json`) {
+        live += 1;
+        continue;
+      }
       const file = path.join(WORKER_DIR, name);
       let age = Infinity;
       try { age = Date.now() - fs.statSync(file).mtimeMs; } catch {}
