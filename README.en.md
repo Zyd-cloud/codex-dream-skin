@@ -190,6 +190,7 @@ Get-Content "$s\codex-watch.log" -Tail 30
 | Skin does not apply and status shows `injector=stale` | Codex identity changed after an update or restart. Click **Refresh** and wait for automatic recovery. |
 | Taskbar shows the blue badge icon | Codex did not start through package activation. Restart it with the plugin-created `Codex` shortcut. |
 | Market fails to load | Network unavailable or dreamskin.cc is temporarily down. Click **Load market** again later. |
+| Installing a market theme fails with `cannot find an overload for "ExtractToDirectory"` | Older releases unpacked through a system module that breaks when a PowerShell 7 module path is inherited. Since 1.1.7 the plugin unpacks packages itself and keeps PowerShell 7 modules away from Windows PowerShell. |
 | Local theme list is empty | Initial bootstrap did not complete. Confirm the official Store build of Codex is installed, then restart Magpie. |
 | Codex closes and will not reopen | Check `launch.log` for `waiting`. The launcher waits for the old instance to release its profile lock. |
 

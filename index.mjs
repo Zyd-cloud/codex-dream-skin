@@ -9,11 +9,12 @@
 // This mirrors how magpie-ssh-remote is built: `index.mjs` spawns a detached
 // helper and returns `{}`.
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { desktopModulePath } from "./psenv.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WORKER = path.join(ROOT, "worker.mjs");
@@ -40,18 +41,44 @@ function log(message) {
 
 /** True when a live worker already owns the plugin. */
 function workerIsRunning() {
+  let info = null;
   try {
-    const info = JSON.parse(fs.readFileSync(PID_FILE, "utf8"));
-    if (!info || !Number.isInteger(info.pid)) return false;
-
-    const out = spawnSync("powershell.exe", [
-      "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-      `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${info.pid}" -ErrorAction SilentlyContinue; if ($p -and $p.CommandLine -like '*worker.mjs*') { 'yes' } else { 'no' }`,
-    ], { encoding: "utf8", timeout: 15000, windowsHide: true });
-    return (out.stdout || "").trim() === "yes";
+    info = JSON.parse(fs.readFileSync(PID_FILE, "utf8"));
   } catch {
     return false;
   }
+  if (!info || !Number.isInteger(info.pid)) return false;
+
+  // A worker from another copy of the plugin -- an older install, or a
+  // checkout the user ran by hand -- publishes its state into its own folder,
+  // so the page in this folder would never see an answer. It does not count.
+  const holderRoot = info.root ? path.resolve(info.root).toLowerCase() : null;
+  if (holderRoot && holderRoot !== path.resolve(ROOT).toLowerCase()) {
+    log(`worker ${info.pid} serves ${info.root}, not this copy`);
+    return false;
+  }
+
+  // A signal-0 probe is instant, and a lock file whose worker was killed is
+  // the common case. No PowerShell start on every click in the page.
+  try {
+    process.kill(info.pid, 0);
+  } catch {
+    // The worker is gone but its lock file is not. Clear it, so the next
+    // start does not have to fight a lock nobody holds.
+    try { fs.rmSync(PID_FILE, { force: true }); } catch {}
+    return false;
+  }
+
+  // The worker beats every few seconds, so a lock file that has gone quiet
+  // while its process id still exists means the id was recycled by an
+  // unrelated program.
+  let age = Infinity;
+  try { age = Date.now() - fs.statSync(PID_FILE).mtimeMs; } catch {}
+  if (age > 60_000) {
+    try { fs.rmSync(PID_FILE, { force: true }); } catch {}
+    return false;
+  }
+  return true;
 }
 
 function startWorker() {
@@ -64,7 +91,15 @@ function startWorker() {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
-      env: { ...process.env, CODEX_DREAM_SKIN_WORKER: "1" },
+      // The worker starts Windows PowerShell. Hand it a Windows PowerShell
+      // module path, so a PowerShell 7 module folder that this host happened
+      // to inherit cannot break the engine. The change is scoped to the
+      // child: the host process keeps the environment it came with.
+      env: {
+        ...process.env,
+        PSModulePath: desktopModulePath(process.env),
+        CODEX_DREAM_SKIN_WORKER: "1",
+      },
     });
     child.unref();
     log(`spawned worker (${process.execPath})`);

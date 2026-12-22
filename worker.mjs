@@ -20,6 +20,14 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { applyDesktopModulePath } from "./psenv.mjs";
+
+// Every PowerShell this worker starts inherits the module path of whatever
+// started it. Left alone, that can put the PowerShell 7 module folders in
+// front of a Windows PowerShell 5.1 child, and the engine then runs modules
+// that need .NET Core. Fixing it once, here, covers the worker and every
+// script it spawns.
+applyDesktopModulePath();
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // Derive the state root from LOCALAPPDATA when it is there: a preview host runs
@@ -342,7 +350,13 @@ function runPs(script, args, timeoutMs = 120000) {
       ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", bin, ...args],
       { encoding: "utf8", timeout: timeoutMs, windowsHide: true });
     const line = (out.stdout || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop();
-    if (!line) return { ok: false, error: (out.stderr || "no output").trim().slice(0, 300) };
+    if (!line) {
+      // Say what actually went wrong: the engine prints its own error as JSON,
+      // so an empty stdout means the script died before that -- and the
+      // reason is in stderr.
+      const detail = `${out.stderr || ""} ${out.error?.message || ""}`.trim().replace(/\s+/g, " ");
+      return { ok: false, error: detail.slice(0, 300) || "no output" };
+    }
     try { return JSON.parse(line); } catch { return { ok: false, error: line.slice(0, 300) }; }
   } catch (error) {
     return { ok: false, error: `${error?.message ?? error}` };
@@ -1073,6 +1087,15 @@ async function commandLoop() {
 // --- single instance --------------------------------------------------------
 
 function workerPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  // A signal-0 probe answers in microseconds. The lock file usually outlives
+  // its worker -- the process was killed, so the exit handler never ran -- and
+  // that case is now free instead of a PowerShell start per check.
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
   try {
     const out = spawnSync("powershell.exe", [
       "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
@@ -1080,7 +1103,9 @@ function workerPidAlive(pid) {
     ], { encoding: "utf8", timeout: 15000, windowsHide: true });
     return (out.stdout || "").trim() === "yes";
   } catch {
-    return false;
+    // The probe itself failed while the process is demonstrably there. Assume
+    // the holder is alive rather than stealing the lock from it.
+    return true;
   }
 }
 
@@ -1153,9 +1178,36 @@ function releaseWorkerSlot() {
  * count live workers by listing a directory instead of running a CIM query.
  */
 function touchWorkerSlot() {
+  let raw = null;
   try {
-    const info = JSON.parse(fs.readFileSync(PID_FILE, "utf8"));
-    if (info?.pid !== process.pid) return;   // someone else owns the slot now
+    raw = fs.readFileSync(PID_FILE, "utf8");
+  } catch {
+    raw = null;
+  }
+
+  if (raw === null) {
+    // The lock file is gone. Take it back, unless somebody else was faster.
+    if (!claimWorkerSlot()) stopForLostSlot("the lock file disappeared");
+    return;
+  }
+
+  let info = null;
+  try { info = JSON.parse(raw); } catch { info = null; }
+  if (!info || !Number.isInteger(info.pid)) {
+    // A half-written lock file. Replace it with a good one.
+    try { fs.rmSync(PID_FILE, { force: true }); } catch {}
+    if (!claimWorkerSlot()) stopForLostSlot("the lock file was unreadable");
+    return;
+  }
+  if (info.pid !== process.pid) {
+    // Another worker owns the plugin now. Two workers publishing the same
+    // state.js and racing for the same command is what made a switch look
+    // like it did nothing, so the loser steps down.
+    stopForLostSlot(`pid ${info.pid} owns the lock`);
+    return;
+  }
+
+  try {
     const now = new Date();
     fs.utimesSync(PID_FILE, now, now);
   } catch {}
@@ -1169,6 +1221,13 @@ function touchWorkerSlot() {
     const now = new Date();
     fs.utimesSync(marker, now, now);
   } catch {}
+}
+
+/** Give up the worker slot: another worker owns the plugin. */
+function stopForLostSlot(reason) {
+  log(`lost the worker lock (${reason}); stopping pid ${process.pid}`);
+  try { fs.rmSync(path.join(WORKER_DIR, `${process.pid}.json`), { force: true }); } catch {}
+  process.exit(0);
 }
 
 /** Remove markers of workers that stopped beating; return how many are left. */

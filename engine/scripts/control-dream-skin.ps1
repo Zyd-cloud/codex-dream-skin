@@ -500,7 +500,10 @@ try {
         } else {
           $tmp = Join-Path $env:TEMP ("dreamskin-import-" + [guid]::NewGuid().ToString('N'))
           try {
-            Expand-Archive -LiteralPath $SourceZip -DestinationPath $tmp -Force
+            # Not Expand-Archive: the module it resolves to depends on the
+            # module path this process inherited, and the PowerShell 7 build
+            # of that module cannot unpack on .NET Framework at all.
+            Expand-DreamSkinArchive -Path $SourceZip -Destination $tmp
             # tolerate a single top-level folder inside the zip
             $entries = @(Get-ChildItem $tmp -Force)
             $root = $tmp

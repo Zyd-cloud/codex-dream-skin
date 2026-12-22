@@ -48,6 +48,64 @@ function Test-DreamSkinPathWithin {
   }
 }
 
+<#
+  Unpack a zip without Expand-Archive.
+
+  Expand-Archive is not safe to use here. Which implementation runs depends on
+  the module path the process happens to inherit: a Windows PowerShell 5.1
+  process that sees a PowerShell 7 module folder first loads the PowerShell 7
+  build of Microsoft.PowerShell.Archive, and that build unpacks through a
+  three-argument ZipFileExtensions.ExtractToDirectory that .NET Framework does
+  not have. The install then died with "cannot find an overload for
+  ExtractToDirectory and the argument count 3", and the market install failed
+  for everyone whose session inherited such a path.
+
+  ZipFileExtensions.ExtractToFile(ZipArchive, String, Boolean) exists in every
+  .NET Framework since 4.5 and in .NET Core, so unpacking entry by entry works
+  the same on both. Entries that would land outside the target folder are
+  refused: the packages come from the network, and a zip must never be able to
+  write outside the folder it was unpacked into.
+#>
+function Expand-DreamSkinArchive {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Destination
+  )
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "archive not found: $Path" }
+
+  try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue } catch {}
+
+  $root = [System.IO.Path]::GetFullPath($Destination)
+  New-Item -ItemType Directory -Force -Path $root | Out-Null
+
+  $archive = $null
+  try {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    foreach ($entry in $archive.Entries) {
+      $name = ($entry.FullName -replace '\\', '/').TrimStart('/')
+      if (-not $name) { continue }
+      if ($name -match '^[A-Za-z]:') { throw "archive entry has an absolute path: $($entry.FullName)" }
+
+      $target = [System.IO.Path]::GetFullPath((Join-Path $root ($name -replace '/', '\')))
+      if (-not (Test-DreamSkinPathWithin -Path $target -Root $root)) {
+        throw "archive entry would land outside the target folder: $($entry.FullName)"
+      }
+
+      if ($name.EndsWith('/')) {
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        continue
+      }
+      $parent = Split-Path -Parent $target
+      if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+      }
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+    }
+  } finally {
+    if ($archive) { $archive.Dispose() }
+  }
+}
+
 function Get-DreamSkinRuntimeEnginePaths {
   param([string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'))
   $root = Join-Path ([System.IO.Path]::GetFullPath($StateRoot)) 'engine'
