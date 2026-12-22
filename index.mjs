@@ -25,7 +25,7 @@ const STATE_ROOT =
   || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "CodexDreamSkin");
 const PID_FILE = path.join(STATE_ROOT, "worker.pid");
 const LOG_FILE = path.join(STATE_ROOT, "plugin-autostart.log");
-const PLUGINS_JSON = path.join(
+const PLUGINS_JSON = process.env.CODEX_DREAM_SKIN_PLUGINS_JSON || path.join(
   process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
   "magpie",
   "plugins.json",
@@ -108,8 +108,12 @@ function isActiveInstall() {
     const doc = JSON.parse(fs.readFileSync(PLUGINS_JSON, "utf8"));
     const list = Array.isArray(doc.plugins) ? doc.plugins : [];
     const self = path.resolve(ROOT).toLowerCase();
+    const selfName = path.basename(ROOT).toLowerCase();
     return list.some((p) => {
       if (!p || typeof p.spec !== "string") return false;
+      // A github: spec is installed under node_modules by package name, so its
+      // resolved path would never equal ROOT. Match the package folder instead.
+      if (/^github:/i.test(p.spec)) return path.basename(p.spec).toLowerCase().replace(/#.*$/, "") === selfName;
       try { return path.resolve(p.spec).toLowerCase() === self; } catch { return false; }
     });
   } catch {
