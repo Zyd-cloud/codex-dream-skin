@@ -119,6 +119,23 @@ function Test-PortUp {
   } catch { return $false }
 }
 
+function Get-CodexProcesses {
+  return @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
+}
+
+function Get-OldestCodexProcessAge {
+  param([Parameter(Mandatory = $true)] [object[]] $Processes)
+  $oldest = $null
+  foreach ($p in $Processes) {
+    try {
+      $created = $p.CreationDate
+      if ($created -and (($null -eq $oldest) -or ($created -lt $oldest))) { $oldest = $created }
+    } catch {}
+  }
+  if ($null -eq $oldest) { return 0 }
+  return ((Get-Date) - $oldest).TotalSeconds
+}
+
 function Get-BrowserId {
   # Only a live endpoint counts. Falling back to the id saved in state.json
   # used to start an injector pinned to a browser that was already gone, which
@@ -286,10 +303,21 @@ if (-not (Test-Path -LiteralPath $injector -PathType Leaf)) {
 # while, so a user who is about to click is never raced, and one who already
 # clicked and got nothing still gets a working Codex.
 $absentSinceFile = Join-Path $root 'codex-absent-since.txt'
-$relaunchAfterSeconds = 90
+$relaunchAfterSeconds = 25
+$startupGraceSeconds = 6
 
 if (-not (Test-PortUp)) {
   $now = Get-Date
+  $codexProcesses = Get-CodexProcesses
+  $codexAge = Get-OldestCodexProcessAge -Processes $codexProcesses
+  # A Codex update often restarts with no CDP flag. If the process has already
+  # settled, there is no reason to wait 25 seconds: rebuild it immediately.
+  # The short grace only covers a genuine cold start where the window is still
+  # being created, so we do not race a user clicking the app.
+  if ($codexProcesses.Count -gt 0 -and $codexAge -ge $startupGraceSeconds) {
+    Write-Log "Codex is running without CDP and has settled (${codexAge:n0}s); restarting it now"
+    try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
+  } else {
   $absentSince = $null
   if (Test-Path -LiteralPath $absentSinceFile -PathType Leaf) {
     try { $absentSince = [datetime]::Parse((Get-Content -LiteralPath $absentSinceFile -Raw).Trim()) } catch { $absentSince = $null }
@@ -306,6 +334,7 @@ if (-not (Test-PortUp)) {
   if ($absentFor -lt $relaunchAfterSeconds) {
     Write-Log ("no CDP endpoint on port {0}; absent {1:n0}s, will relaunch at {2}s" -f $port, $absentFor, $relaunchAfterSeconds)
     exit 0
+  }
   }
 
   # A relaunch that failed (Codex refused CDP, port stayed down) must not be

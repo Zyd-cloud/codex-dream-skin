@@ -76,10 +76,37 @@ function Test-CodexHasCdp {
   return [bool]$main
 }
 
+function Get-CodexPortOwnerPid {
+  try {
+    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
+    foreach ($listener in $listeners) {
+      $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$listener.OwningProcess)" -ErrorAction SilentlyContinue
+      if ($proc -and $proc.Name -eq 'ChatGPT.exe') { return [int]$proc.ProcessId }
+    }
+  } catch {}
+  return 0
+}
+
+function Test-CodexCdpEndpoint {
+  try {
+    $response = Invoke-WebRequest "http://127.0.0.1:$Port/json/version" -TimeoutSec 2 -UseBasicParsing
+    $json = $response.Content | ConvertFrom-Json
+    return [bool]($json.webSocketDebuggerUrl -match "/devtools/browser/[A-Za-z0-9._-]{1,200}$")
+  } catch { return $false }
+}
+
 $closingCodex = $false
 $existingWindow = Get-CodexMainWindow
+$portOwnerPid = Get-CodexPortOwnerPid
+if ($portOwnerPid -gt 0 -and (Test-CodexCdpEndpoint)) {
+  # A Codex update can restart the app while keeping the CDP listener alive.
+  # That process is already usable; do not close it just because the shortcut
+  # was invoked again.
+  Write-LaunchLog "Codex CDP endpoint already active on $Port (pid $portOwnerPid); stopped"
+  exit 0
+}
 if ($existingWindow) {
-  if (Test-CodexHasCdp) {
+  if (Test-CodexHasCdp -and (Test-CodexCdpEndpoint)) {
     [Win32Window.Api]::ShowWindow($existingWindow.MainWindowHandle, 9) | Out-Null   # SW_RESTORE
     [Win32Window.Api]::SetForegroundWindow($existingWindow.MainWindowHandle) | Out-Null
     Write-LaunchLog "Codex already running with CDP on $Port; raised it and stopped"
@@ -93,7 +120,11 @@ if ($existingWindow) {
   try { $existingWindow.CloseMainWindow() | Out-Null } catch {}
 }
 
-$waitSeconds = 30
+# A Codex update leaves a fully started process with no CDP flag. Waiting for
+# every child process to exit is only needed when WE asked it to close; when
+# the app is already settled and we are rebuilding it, a short wait is enough
+# for the profile lock to clear.
+$waitSeconds = if ($closingCodex) { 30 } else { 8 }
 $waitStart = Get-Date
 $deadline = $waitStart.AddSeconds($waitSeconds)
 $loggedWait = $false
