@@ -1,134 +1,228 @@
-# Codex Dream Skin · a magpie plugin
+# Dream Skin for Magpie
+
+A [Magpie](https://github.com/yetone/magpie) plugin that applies a complete theme to Codex on Windows. It includes a theme manager and a community market. After installation, open **Codex Dream Skin** from the Magpie sidebar.
 
 <p align="center">
-  <img src="./docs/screenshot.png" alt="Codex Dream Skin inside magpie: the local theme grid and the community market" width="860">
+  <img src="./docs/screenshot.png" alt="Dream Skin for Magpie management page" width="860">
 </p>
 
-<p align="center"><sub>The page inside magpie — 14 bundled themes, 周青眉 active by default, community market on the right</sub></p>
+> English documentation · [中文说明](./README.md)
 
-Wallpaper themes for Codex, packaged as a [magpie](https://github.com/yetone/magpie)
-plugin: it bootstraps its own skin engine, creates the launcher shortcut, and
-manages themes — local and from the community market — from a page inside magpie.
+## What this plugin does
 
-> 中文说明: [README.md](./README.md)
+Codex has no built-in theme manager, and its normal launch path does not open the debugging port required by the skin injector. This plugin completes the whole chain:
 
-## What it does
+1. Deploys the theme engine and bundled themes after installation.
+2. Creates a `Codex` shortcut on the current user's Desktop and in the Start Menu.
+3. Starts Codex with the debugging port when that shortcut is used.
+4. Connects the background injector to that port and applies the selected theme.
+5. Checks the debugging port and injector identity after Codex updates or restarts, then rebuilds or reconnects when needed.
 
-- **Real theming**, not a wallpaper pasted behind the UI: sidebar, main surface,
-  composer and titlebar all get the theme's treatment.
-- **14 themes included** (周青眉 active by default), so a fresh install opens with a library
-- **Edit or delete a theme**: rename it, switch its appearance, task mode, safe area and
-  focus point; a save repaints the theme that is in use right away. Deleting asks for
-  confirmation first, and refuses while the theme is on screen
-- **Back to stock** with one button — no uninstall, no restart.
-- **Community market** — [dreamskin.cc](https://dreamskin.cc/gallery), the same
-  catalog Codex++ uses (800+ themes): search, preview, download, apply.
-- **Bootstrap** — on a machine with only magpie and Codex, enabling the plugin
-  deploys the engine, seeds a default theme and creates the desktop shortcut.
-- **Self-maintaining** — log rotation, archive and orphan cleanup, and a health
-  pass that writes to the log only when something changes.
+From the Magpie sidebar you can switch themes, restore the stock appearance, edit local themes, or install themes from the community market.
 
 ## Requirements
 
-Windows 10/11 · Codex installed (the `OpenAI.Codex` MSIX package) · magpie
-running. No administrator rights needed.
+| Item | Requirement |
+| --- | --- |
+| OS | Windows 10 / 11 |
+| Codex | Official Microsoft Store / MSIX package named `OpenAI.Codex` |
+| Magpie | Installed and running |
+| Node.js | No separate installation required; the plugin uses the local Node.js runtime or Magpie's runtime |
+| Permissions | Normal user; administrator rights are not required |
 
-## Install
+Only the official Store build of Codex is supported. Portable or non-store installs are not recognized.
+
+## Installation
+
+### Install from Magpie's plugin market (recommended)
+
+1. Open Magpie's plugin market.
+2. Search for `Dream Skin for Magpie` or `codex-dream-skin`.
+3. Install and enable the plugin.
+4. Open **Codex Dream Skin** from the Magpie sidebar.
+
+If the market entry is not visible yet, add the GitHub repository directly:
+
+```text
+github:Zyd-cloud/codex-dream-skin
+```
+
+### Install from a command line
 
 ```powershell
-git clone https://github.com/<you>/codex-dream-skin.git "$env:USERPROFILE\.config\magpie\plugins-local\codex-dream-skin"
-magpie plugin add "$env:USERPROFILE\.config\magpie\plugins-local\codex-dream-skin"
+magpie plugin add github:Zyd-cloud/codex-dream-skin
 magpie plugin on codex-dream-skin
 ```
 
-Then launch Codex **from the desktop shortcut** the plugin creates — it is the
-only entry point that passes the debugging port the injector needs. Open the page
-from magpie's Plugins group.
+If `magpie` is not in `PATH`, use the full path to the Magpie executable.
 
-The shortcut is written as `Codex.lnk` on the Desktop and in the Start Menu, with
-`wscript.exe` running `launch-codex-hidden.vbs` (no console flash) and the icon
-taken from your own Codex install. Bootstrap re-runs every few hours, so a deleted
-shortcut comes back; create `%LOCALAPPDATA%\CodexDreamSkin\no-shortcuts.flag` to
-stop that.
+## What happens after the first install
 
-## Theme market
+The background worker performs initial setup automatically:
 
-The catalog comes from **https://dreamskin.cc** (/gallery to browse, /studio to author,
-/docs for the package format, /download for the client), served by
-https://api.dreamskin.cc/v1/themes — 880 themes at the time of writing.
+- Copies the engine to `%LOCALAPPDATA%\CodexDreamSkin\engine\`.
+- Imports bundled themes and activates the default theme, **周青眉**.
+- Creates `Codex.lnk` on the current user's Desktop.
+- Creates `Codex.lnk` in the current user's Start Menu.
+- Starts the background injector and process watcher.
 
-Every theme declares a license in its manifest.json, chosen by its author. The spread is
-uneven: about 41% MIT, 13% CC BY 4.0, the rest Personal Use / All Rights Reserved / Fan-Art,
-plus a few values that are plainly junk. /docs notes that LICENSE.txt is reserved and unused
-in the current version, so **the market has no blanket terms — the manifest is the terms**.
+Shortcut paths are resolved from the current user profile. They are never hard-coded to a particular username:
 
-Downloading and using a theme is therefore between the user and its author. This plugin only
-verifies a package (size + SHA-256) before installing it and redistributes nothing; the one theme
-bundled in this repository is default-theme/, generated art. To check whether a theme may be
-reused, read the license on its /themes/<versionId> page or in the package manifest.
-## Why the shortcut matters
-
-Codex is a Chromium app holding an exclusive lock on its `user-data-dir`. Close it
-and immediately start it again and the new instance loses the lock race and exits
-within seconds — no crash dump, no Windows error event, Sentry reporting
-`status: ok, errors: 0`. The launcher waits for the previous instance to finish,
-and starts Codex through its package identity so the taskbar keeps the app's own
-logo instead of the icon embedded in the executable.
-
-## Where things live
-
-Everything is under `%LOCALAPPDATA%\CodexDreamSkin\`. Logs worth reading:
-`plugin-autostart.log` (the plugin, including the health pass), `launch.log` (the
-launcher's decisions), `codex-watch.log` (Codex process lifecycle).
-
-The health pass runs every 10 minutes and writes only on change:
-
-```
-health: ok | workers=1 images=2/1MB previews=13+384 claims=30 log=1KB watch=62KB state=116KB injector=fresh
-health: 1 issue(s) -- 3 worker processes sharing the lock (expected 1) | workers=3 ...
-health: back to normal (was 1 issue(s)) | workers=1 ...
+```text
+C:\Users\<your username>\Desktop\Codex.lnk
+C:\Users\<your username>\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Codex.lnk
 ```
 
-## How it is put together
+If your Desktop is redirected to OneDrive or another folder, the shortcut is created in the actual Desktop folder.
 
-The page runs in a sandboxed iframe (`allow-scripts`, `connect-src 'none'`), so it
-has no network and no magpie API. Two channels remain:
+The shortcut points to `%LOCALAPPDATA%\CodexDreamSkin\launch-codex-hidden.vbs` for the current user. The hidden launcher then starts the real launcher, which:
 
-```
-read   <script src="state.js">          the worker writes state into the page folder
-write  magpie.options.set({ request })  the page's only write channel
-```
+- Waits for the previous Codex instance to release its profile lock.
+- Starts Codex through Windows package activation so the taskbar icon is correct.
+- Adds `--remote-debugging-port=9335` so the injector can connect.
+- Reuses an existing healthy debugging port instead of starting a second Codex.
 
-Writing options makes magpie tear down and re-create the plugin host, so state
-travels through a file instead, and all long-lived work lives in `worker.mjs`,
-which a host restart cannot interrupt.
-
-## Tests
-
-The three UI tests load the real page in headless Edge with a stubbed bridge, so
-they touch neither magpie nor your configuration.
+The plugin repeats bootstrap every six hours. If you delete the shortcut, it will be recreated. To stop shortcut creation, create this marker before enabling the plugin:
 
 ```powershell
-cd tests
-node ui-test.mjs
-node ui-market-test.mjs
-node ui-redraw-test.mjs
+New-Item "$env:LOCALAPPDATA\CodexDreamSkin\no-shortcuts.flag"
 ```
+
+The marker only prevents future creation; it does not remove existing shortcuts.
+
+## Daily use
+
+### Start Codex
+
+Use the new `Codex` shortcut on the Desktop or in the Start Menu.
+
+Starting Codex from the original entry may still recover automatically, but the first attempt can wait while the plugin detects the missing debugging port and rebuilds Codex. Use the plugin-created shortcut for immediate results.
+
+### Open the management page
+
+Find **Codex Dream Skin** in the Magpie sidebar and click it.
+
+The page header shows:
+
+- Number of local themes
+- Active theme
+- Codex and injector status
+
+### Manage local themes
+
+| Action | Result |
+| --- | --- |
+| **Use** | Switches the theme immediately; Codex does not restart |
+| **Edit** | Changes name, appearance, task mode, safe area, focus point, and related settings |
+| **Delete** | Removes a local theme; the active theme must be switched out first |
+| **Apply skin** | Re-enables the theme after restoring the stock appearance |
+| **Restore stock appearance** | Temporarily removes all skin changes and returns Codex to its native UI |
+| **Refresh** | Reloads state and refreshes previews |
+
+### Use the community market
+
+1. Click **Load market**.
+2. Search by theme name or author.
+3. Open a theme card to preview it.
+4. Click **Install**. The plugin downloads the package, verifies its size and SHA-256, installs it, and applies it.
+
+The catalog comes from [dreamskin.cc](https://dreamskin.cc/gallery). Licenses are declared by theme authors in `manifest.json`. Check the author's page and the package manifest before reusing a theme. This plugin verifies package integrity and installs it; it does not change licensing information.
+
+## Automatic recovery after Codex updates
+
+Codex may restart itself after an update without the debugging port the plugin needs. The plugin then:
+
+1. Detects that the port disappeared.
+2. Rebuilds Codex immediately if an already-running Codex process has settled without a debugging port.
+3. Waits briefly if Codex is still starting.
+4. Starts Codex with the correct arguments.
+5. Replaces the injector when it is still bound to an obsolete browser identity, then reconnects.
+
+You normally do not need to restart Codex manually. The page may briefly show the injector as stale; it returns to normal automatically after recovery.
+
+## Where data is stored
+
+All user data is stored under:
+
+```text
+%LOCALAPPDATA%\CodexDreamSkin\
+```
+
+| Path | Description |
+| --- | --- |
+| `engine\` | Deployed engine scripts and assets |
+| `themes\<id>\` | Local theme library |
+| `active-theme\` | Currently active theme |
+| `images\` | Archived background copies; cleaned up automatically |
+| `paused` | Present while stock appearance is active |
+| `settings.json` | Debugging port and other small settings |
+| `launch-codex.ps1` | Codex launcher |
+| `launch-codex-hidden.vbs` | Console-free launcher wrapper |
+| `launch.log` | Launcher decision log |
+| `plugin-autostart.log` | Plugin, injector, and health-check log |
+| `codex-watch.log` | Codex process lifecycle log |
+| `state.json` | Cached Codex and injector identity |
+
+Deleting `%LOCALAPPDATA%\CodexDreamSkin\` removes installed local themes and user state.
+
+## Uninstall
+
+1. Disable or remove the plugin in Magpie.
+2. Delete `%LOCALAPPDATA%\CodexDreamSkin\`.
+3. Delete the `Codex` shortcuts from the Desktop and Start Menu.
+
+To temporarily return to Codex's native UI, use **Restore stock appearance** in the page. No uninstall is needed.
+
+## Troubleshooting
+
+Check the status in the page header first. If the injector is shown as stale, click **Refresh**. If it does not recover, inspect the logs.
+
+```powershell
+$s = "$env:LOCALAPPDATA\CodexDreamSkin"
+Get-Content "$s\plugin-autostart.log" -Tail 30
+Get-Content "$s\launch.log" -Tail 20
+Get-Content "$s\codex-watch.log" -Tail 30
+```
+
+| Symptom | Likely cause and action |
+| --- | --- |
+| Page keeps showing `state.js 尚未生成` | The plugin worker did not start. Confirm the plugin is enabled in Magpie, then restart Magpie. |
+| Skin does not apply and status shows `injector=stale` | Codex identity changed after an update or restart. Click **Refresh** and wait for automatic recovery. |
+| Taskbar shows the blue badge icon | Codex did not start through package activation. Restart it with the plugin-created `Codex` shortcut. |
+| Market fails to load | Network unavailable or dreamskin.cc is temporarily down. Click **Load market** again later. |
+| Local theme list is empty | Initial bootstrap did not complete. Confirm the official Store build of Codex is installed, then restart Magpie. |
+| Codex closes and will not reopen | Check `launch.log` for `waiting`. The launcher waits for the old instance to release its profile lock. |
+
+The health check runs every ten minutes by default and writes a baseline once per day when everything is normal. To run it more often while debugging:
+
+```powershell
+$env:CODEX_DREAM_SKIN_HEALTH_MS = "3000"
+```
+
+## Debugging port
+
+The default port is `9335`. The worker owns the `PORT` constant and can be overridden with the `CODEX_DREAM_SKIN_PORT` environment variable. PowerShell scripts accept `-Port`; their defaults match the worker.
+
+Most users do not need to change this port. If another program occupies `9335`, close it, then restart Magpie and the plugin.
+
+## Project layout
+
+```text
+index.mjs                 Magpie plugin entry; starts the background worker
+worker.mjs                Long-lived process for bootstrap, supervision, commands, state, and health checks
+page/                     Management page
+engine/assets/            Rendering assets
+engine/scripts/           Injector, control, bootstrap, supervision, and Codex watcher scripts
+launcher/                 Codex launcher and console-free wrapper
+themes/                   Bundled themes
+docs/screenshot.png       README screenshot
+tests/                    Headless browser tests
+```
+
+The page runs in a sandboxed Magpie iframe. It has no network and no Magpie API and communicates through `state.js` for reads and `options.request` for writes. Long-running work lives in `worker.mjs`, so Magpie rebuilding the plugin host does not interrupt theme changes or injector recovery.
 
 ## License
 
-[AGPL-3.0-only](./LICENSE). The engine scripts come from
-[axdlee/Codex-Dream-Skin](https://github.com/axdlee/Codex-Dream-Skin) (MIT) and the
-renderer and skin CSS from
-[Fei-Away/Codex-Dream-Skin](https://github.com/Fei-Away/Codex-Dream-Skin) (MIT) —
-both are the same Codex Dream Skin project.
-
-The repository is AGPL-3.0 for one reason only: `engine/assets/safe-css.js` is a
-port of the Safe CSS compiler from
-[BigPizzaV3/CodexPlusPlus](https://github.com/BigPizzaV3/CodexPlusPlus) (AGPL-3.0).
-Nothing else here comes from Codex++. Replace that one file and the rest can be MIT.
-
-Attribution, the changes made to upstream, and what is deliberately excluded are in
-[THIRD_PARTY.md](./THIRD_PARTY.md).
+[AGPL-3.0-only](./LICENSE). Third-party attribution and modification details are in [THIRD_PARTY.md](./THIRD_PARTY.md).
 
 Unofficial. Not affiliated with OpenAI.
