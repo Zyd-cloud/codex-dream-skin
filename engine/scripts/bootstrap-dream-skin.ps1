@@ -45,6 +45,7 @@ try {
   . (Join-Path $scripts 'common-windows.ps1')
   . (Join-Path $scripts 'theme-windows.ps1')
 
+  if (Test-DreamSkinRemoved $StateRoot) { throw 'Plugin is uninstalled.' }
   # 1. Codex must exist. Everything else depends on it.
   try {
     $codex = Get-DreamSkinCodexInstall -ErrorAction Stop
@@ -91,6 +92,7 @@ try {
       $library = Join-Path (Split-Path $EngineRoot -Parent) 'themes'
     }
     $seeded = 0
+    $seedError = $null
     if (Test-Path -LiteralPath $library -PathType Container) {
       foreach ($source in (Get-ChildItem -LiteralPath $library -Directory -ErrorAction SilentlyContinue)) {
         if (-not (Test-Path -LiteralPath (Join-Path $source.FullName 'theme.json') -PathType Leaf)) { continue }
@@ -99,17 +101,21 @@ try {
           $declared = "$((Get-Content -LiteralPath (Join-Path $source.FullName 'theme.json') -Raw -Encoding UTF8 | ConvertFrom-Json).id)"
           if ($declared) { $id = $declared }
         } catch {}
-        $target = Join-Path $paths.Saved $id
-        if (Test-Path -LiteralPath $target) { continue }
         try {
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
-          Copy-Item -Path (Join-Path $source.FullName '*') -Destination $target -Recurse -Force
+          Assert-DreamSkinPart $id
+          $target = Join-Path $paths.Saved $id
+          if (Test-Path -LiteralPath $target) { continue }
+          Install-DreamSkinTheme -Paths $paths -Target $target -SourceDir $source.FullName
           $seeded += 1
-        } catch {}
+        } catch { if (-not $seedError) { $seedError = $_.Exception.Message } }
       }
     }
     $steps.seededThemes = $seeded
     $saved = @(Get-DreamSkinSavedThemes -StateRoot $StateRoot -SkipImageMetadata)
+    if ($saved.Count -eq 0) {
+      if ($seedError) { throw "Cannot install bundled themes: $seedError" }
+      throw 'No bundled themes were found. Reinstall the plugin in Magpie.'
+    }
   }
 
   # 4. Make sure something is active.

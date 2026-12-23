@@ -62,18 +62,16 @@ Add-Type -Namespace Win32Window -Name Api -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 '@ -ErrorAction SilentlyContinue
 
-function Get-CodexMainWindow {
-  foreach ($p in (Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue)) {
-    if ($p.MainWindowHandle -ne 0) { return $p }
+function Get-CodexPackageProcesses {
+  # ChatGPT Desktop may have the same executable name. Only the Store Codex
+  # package owns the window this launcher is allowed to ask to close.
+  Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -match '\\WindowsApps\\OpenAI\.Codex_[^\\]+\\app\\ChatGPT\.exe$'
   }
-  return $null
 }
 
-function Test-CodexHasCdp {
-  # Any ChatGPT.exe carrying our debugging port means the skin can attach.
-  $main = Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like "*remote-debugging-port=$Port*" }
-  return [bool]$main
+function Get-CodexMainWindow {
+  Get-CodexPackageProcesses | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
 }
 
 function Get-CodexPortOwnerPid {
@@ -81,7 +79,7 @@ function Get-CodexPortOwnerPid {
     $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
     foreach ($listener in $listeners) {
       $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$listener.OwningProcess)" -ErrorAction SilentlyContinue
-      if ($proc -and $proc.Name -eq 'ChatGPT.exe') { return [int]$proc.ProcessId }
+      if ($proc -and $proc.ExecutablePath -match '\\WindowsApps\\OpenAI\.Codex_[^\\]+\\app\\ChatGPT\.exe$') { return [int]$proc.ProcessId }
     }
   } catch {}
   return 0
@@ -98,23 +96,16 @@ function Test-CodexCdpEndpoint {
 $closingCodex = $false
 $existingWindow = Get-CodexMainWindow
 $portOwnerPid = Get-CodexPortOwnerPid
-if ($portOwnerPid -gt 0 -and (Test-CodexCdpEndpoint)) {
-  # A Codex update can restart the app while keeping the CDP listener alive.
-  # That process is already usable; do not close it just because the shortcut
-  # was invoked again.
-  Write-LaunchLog "Codex CDP endpoint already active on $Port (pid $portOwnerPid); stopped"
+if ($portOwnerPid -gt 0 -or ($existingWindow -and (Test-CodexCdpEndpoint))) {
+  if ($existingWindow -and -not $env:CODEX_DREAM_SKIN_WORKER) {
+    [Win32Window.Api]::ShowWindow($existingWindow.MainWindowHandle, 9) | Out-Null
+    [Win32Window.Api]::SetForegroundWindow($existingWindow.MainWindowHandle) | Out-Null
+  }
+  Write-LaunchLog "Codex already running with CDP on $Port"
   exit 0
 }
 if ($existingWindow) {
-  if (Test-CodexHasCdp -and (Test-CodexCdpEndpoint)) {
-    [Win32Window.Api]::ShowWindow($existingWindow.MainWindowHandle, 9) | Out-Null   # SW_RESTORE
-    [Win32Window.Api]::SetForegroundWindow($existingWindow.MainWindowHandle) | Out-Null
-    Write-LaunchLog "Codex already running with CDP on $Port; raised it and stopped"
-    exit 0
-  }
-  # Plain Codex with no debugging port: close it gracefully so the skin can be
-  # applied. Ask the window to close first (WM_CLOSE via CloseMainWindow), which
-  # lets Codex save state; force only as a last resort.
+  if ($native -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'uninstalled.json'))) { exit 0 }
   Write-LaunchLog "Codex is running without CDP; closing it to relaunch with debugging on $Port"
   $closingCodex = $true
   try { $existingWindow.CloseMainWindow() | Out-Null } catch {}
@@ -128,53 +119,19 @@ $waitSeconds = if ($closingCodex) { 30 } else { 8 }
 $waitStart = Get-Date
 $deadline = $waitStart.AddSeconds($waitSeconds)
 $loggedWait = $false
-$graceDeadline = $waitStart.AddSeconds(8)
 while ((Get-Date) -lt $deadline) {
-  $procs = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
-  if ($procs.Count -eq 0) { break }
+  if (-not (Get-CodexPackageProcesses)) { break }
   if (-not $loggedWait) {
-    Write-LaunchLog "previous Codex still exiting ($($procs.Count) processes, no window yet); waiting"
+    Write-LaunchLog 'Waiting for the existing Codex instance to close'
     $loggedWait = $true
-  }
-  # Re-ask politely during the grace period; after that, if WE are the ones who
-  # decided to close this plain Codex, stop being polite. Otherwise a window
-  # that ignores CloseMainWindow would leave the skin permanently unattached.
-  if ($closingCodex) {
-    if ((Get-Date) -lt $graceDeadline) {
-      try { $existingWindow.CloseMainWindow() | Out-Null } catch {}
-    } else {
-      foreach ($proc in $procs) {
-        try { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-      }
-      Write-LaunchLog "force-closed $($procs.Count) unresponsive Codex process(es)"
-    }
   }
   Start-Sleep -Milliseconds 400
 }
-if ($loggedWait) {
-  $waited = [math]::Round(((Get-Date) - $waitStart).TotalSeconds, 1)
-  Write-LaunchLog "waited ${waited}s for the previous Codex to exit"
+if (Get-CodexPackageProcesses) {
+  Write-LaunchLog 'Codex is still running. Leaving it open.'
+  exit 0
 }
-
-$stillRunning = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
-if ($stillRunning.Count -gt 0) {
-  if ($closingCodex) {
-    # Kill anything that survived the forced close so the new instance does not
-    # fight the old one for the profile lock.
-    foreach ($proc in $stillRunning) {
-      try { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-    }
-    Start-Sleep -Milliseconds 800
-    $stillRunning = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
-  }
-  if ($stillRunning.Count -gt 0) {
-    # Something the user started is up and we did not decide to close it.
-    # Starting another instance would only fight it for the profile lock, so
-    # treat this as "bring it to the front" and stop here.
-    Write-LaunchLog "Codex is already running after ${waitSeconds}s wait; not starting a second instance"
-    exit 0
-  }
-}
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'uninstalled.json')) { $native = $true }
 
 $exe = $null
 try {
@@ -248,6 +205,7 @@ try {
     [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw
     $entry = $manifest.Package.Applications.Application |
       Where-Object { $_.Executable -like '*ChatGPT.exe' } |
+      Sort-Object { $_.Id -ne 'App' } |
       Select-Object -First 1
     if ($entry -and $entry.Id) { $applicationId = "$($entry.Id)" }
   }

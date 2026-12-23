@@ -48,7 +48,7 @@ fs.writeFileSync(fakeWorker, "setTimeout(() => {}, 600000);\n", "utf8");
 const child = spawn(process.execPath, [fakeWorker], { stdio: "ignore", windowsHide: true });
 
 // A live process that is not a worker at all.
-const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"],
+const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)", fakeWorker],
   { stdio: "ignore", windowsHide: true });
 
 try {
@@ -71,10 +71,17 @@ try {
   check("a quiet lock held by an unrelated process reads as dead",
     resolveLockState({ lockFile: LOCK, expectedRoot: WORK }).state === "dead");
 
-  // A live worker that belongs to another copy of the plugin.
+  writeLock(child.pid, WORK);
+  check("a verified worker in another install reads as foreign",
+    resolveLockState({ lockFile: LOCK, expectedRoot: path.join(WORK, "elsewhere") }).state === "foreign");
   writeLock(child.pid, path.join(WORK, "elsewhere"));
-  check("a worker serving another copy reads as foreign",
-    resolveLockState({ lockFile: LOCK, expectedRoot: WORK }).state === "foreign");
+  check("a fresh lock claiming the wrong root does not authorize a takeover",
+    resolveLockState({ lockFile: LOCK, expectedRoot: WORK }).state === "unknown");
+  ageLock(600_000);
+  check("an identity probe failure cannot authorize a takeover",
+    resolveLockState({ lockFile: LOCK, expectedRoot: WORK, verify: () => "unknown" }).state === "unknown");
+  fs.writeFileSync(LOCK, "{");
+  check("an incomplete fresh lock is protected", resolveLockState({ lockFile: LOCK }).state === "unknown");
 
   // A lock whose worker is gone.
   writeLock(999999, WORK);

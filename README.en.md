@@ -36,10 +36,12 @@ Only the official Store build of Codex is supported. Portable or non-store insta
 
 ### Install from Magpie's plugin market (recommended)
 
-1. Open Magpie's plugin market.
+1. Open **Plugins → Discover** in Magpie.
 2. Search for `Dream Skin for Magpie` or `codex-dream-skin`.
-3. Install and enable the plugin.
+3. Check the author and repository. Magpie marks this GitHub plugin as **unreviewed**. Read the installation prompt and install and enable the plugin if you trust the source.
 4. Open **Codex Dream Skin** from the Magpie sidebar.
+
+The version shown in Discover can lag behind GitHub. To update an existing copy, select **Update** for this plugin under **Plugins → Installed**. If a worker from 1.1.7 or earlier is still running after the update, save your work, sign out of Windows, sign back in and open Magpie to start the new version.
 
 If the market entry is not visible yet, add the GitHub repository directly:
 
@@ -163,13 +165,11 @@ All user data is stored under:
 | `codex-watch.log` | Codex process lifecycle log |
 | `state.json` | Cached Codex and injector identity |
 
-Deleting `%LOCALAPPDATA%\CodexDreamSkin\` removes installed local themes and user state.
-
 ## Uninstall
 
-1. Disable or remove the plugin in Magpie.
-2. Delete `%LOCALAPPDATA%\CodexDreamSkin\`.
-3. Delete the `Codex` shortcuts from the Desktop and Start Menu.
+1. Choose **Restore stock appearance** on the plugin page, then remove the plugin in Magpie.
+2. Allow about two minutes for the worker to confirm removal and exit. This gives Magpie time to complete an update.
+3. Keep your local themes and settings for a future install, or delete `%LOCALAPPDATA%\CodexDreamSkin\` and the Desktop and Start Menu shortcuts created by this plugin.
 
 To temporarily return to Codex's native UI, use **Restore stock appearance** in the page. No uninstall is needed.
 
@@ -191,7 +191,7 @@ Get-Content "$s\codex-watch.log" -Tail 30
 | Taskbar shows the blue badge icon | Codex did not start through package activation. Restart it with the plugin-created `Codex` shortcut. |
 | Market fails to load | Network unavailable or dreamskin.cc is temporarily down. Click **Load market** again later. |
 | Installing a market theme fails with `cannot find an overload for "ExtractToDirectory"` | Older releases unpacked through a system module that breaks when a PowerShell 7 module path is inherited. Since 1.1.7 the plugin unpacks packages itself and keeps PowerShell 7 modules away from Windows PowerShell. |
-| Local theme list is empty | Initial bootstrap did not complete. Confirm the official Store build of Codex is installed, then restart Magpie. |
+| The page says `未就绪` | Check the error at the top, the official Store build of Codex and the installed plugin files. Click **Refresh** after fixing the problem. The plugin also retries failed setup every minute. |
 | Codex closes and will not reopen | Check `launch.log` for `waiting`. The launcher waits for the old instance to release its profile lock. |
 
 The health check runs every ten minutes by default and writes a baseline once per day when everything is normal. To run it more often while debugging:

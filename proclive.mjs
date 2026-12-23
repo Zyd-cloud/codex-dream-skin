@@ -45,25 +45,26 @@ export function processExists(pid) {
   }
 }
 
-/**
- * True when the process is one of our workers.
- *
- * A probe that fails answers "alive": the caller is about to decide whether
- * to take the lock away from somebody, and a failed probe is no reason to
- * take it.
- */
-export function isWorkerProcess(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+// Match the actual entry script, not another program mentioning worker.mjs
+// somewhere in its arguments. Never use probe errors as evidence of death.
+export function workerIdentity(pid, root, stateRoot) {
+  if (!Number.isInteger(pid) || pid <= 0 || !root) return "unknown";
   try {
     const out = spawnSync("powershell.exe", [
       "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-      `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p -and $p.CommandLine -like '*worker.mjs*') { 'yes' } else { 'no' }`,
-    ], { encoding: "utf8", timeout: 15000, windowsHide: true });
-    if (out.error) return true;   // timed out or could not start
-    return (out.stdout || "").trim() === "yes";
-  } catch {
-    return true;
-  }
+      '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n' +
+      'Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '" -ErrorAction Stop | Select-Object Name,CommandLine | ConvertTo-Json -Compress',
+    ], { encoding: "utf8", timeout: 6000, windowsHide: true });
+    if (out.error || out.status !== 0) return "unknown";
+    const p = JSON.parse(out.stdout);
+    if (!p?.CommandLine) return "unknown";
+    if (!/^(?:node|bun|magpie-bun)\.exe$/i.test(p.Name)) return "mismatch";
+    const tokens = Array.from(p.CommandLine.matchAll(/"([^"]*)"|(\S+)/g), m => m[1] ?? m[2]);
+    const eq = (a, b) => a && path.isAbsolute(a) && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+    if (!eq(tokens[1], path.join(root, 'worker.mjs'))) return "mismatch";
+    if (tokens.length === 2) return "match"; // legacy worker, no root parameter
+    return tokens.length === 4 && tokens[2] === '--state-root' && eq(tokens[3], stateRoot) ? "match" : "mismatch";
+  } catch { return "unknown"; }
 }
 
 /** How long ago the lock file was last written, in ms. */
@@ -86,50 +87,25 @@ export function touchLockFile(file) {
   }
 }
 
-/** Remove the lock file. */
-export function clearLockFile(file) {
-  try {
-    fs.rmSync(file, { force: true });
-  } catch {}
-}
-
-/**
- * Work out who owns the lock.
- *
- * Returns one of:
- *   none    -- no lock file
- *   foreign -- the lock belongs to another copy of the plugin
- *   dead    -- the holder is gone
- *   alive   -- the holder is running
- */
-export function resolveLockState({
-  lockFile,
-  expectedRoot = null,
-  staleAfterMs = 60_000,
-  now = Date.now(),
-  verify = isWorkerProcess,
-}) {
+// A new lock may still be in the middle of its exclusive create. Only the
+// claimant reaps a dead lock, after checking the same owner is still there.
+export function resolveLockState({ lockFile, expectedRoot, staleAfterMs = 60_000,
+  now = Date.now(), verify = workerIdentity }) {
   const lock = readLock(lockFile);
-  if (!lock) return { state: "none" };
-
-  if (expectedRoot && lock.root) {
-    const mine = path.resolve(expectedRoot).toLowerCase();
-    const theirs = path.resolve(lock.root).toLowerCase();
-    if (mine !== theirs) {
-      return { state: "foreign", pid: lock.pid, root: lock.root };
-    }
-  }
-
-  if (!processExists(lock.pid)) return { state: "dead", pid: lock.pid };
-
   const age = lockAgeMs(lockFile, now);
-  if (age <= staleAfterMs) return { state: "alive", pid: lock.pid, age };
-
-  // The lock file went quiet. Ask the process itself before believing that.
-  if (verify(lock.pid)) {
-    touchLockFile(lockFile);
-    return { state: "alive", pid: lock.pid, age, refreshed: true };
+  if (!lock) return { state: !fs.existsSync(lockFile) ? "none" : age > staleAfterMs ? "dead" : "unknown" };
+  const { pid, root } = lock;
+  if (!processExists(pid)) return { state: "dead", pid };
+  if (typeof root !== "string" || !path.isAbsolute(root)) return { state: "unknown", pid };
+  const foreign = expectedRoot && path.resolve(expectedRoot).toLowerCase() !== path.resolve(root).toLowerCase();
+  // Checking an unrelated PID on every host reload costs a PowerShell startup
+  // on every click. A recent lock is protected, never used to signal a PID.
+  if (!foreign && age <= staleAfterMs) return { state: "alive", pid, age };
+  const identity = verify(pid, root, path.dirname(lockFile));
+  if (identity !== "match") {
+    return { state: identity === "mismatch" && age > staleAfterMs ? "dead" : "unknown", pid };
   }
-  return { state: "dead", pid: lock.pid, age };
+  if (foreign) return { state: "foreign", pid, root };
+  const refreshed = readLock(lockFile)?.pid === pid && touchLockFile(lockFile);
+  return { state: "alive", pid, age, refreshed };
 }
-

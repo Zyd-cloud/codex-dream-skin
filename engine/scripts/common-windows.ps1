@@ -1,8 +1,18 @@
 . (Join-Path $PSScriptRoot 'config-utf8.ps1')
 
-function Enter-DreamSkinOperationLock {
+function New-DreamSkinMutex {
+  param([string]$StateRoot, [string]$Purpose)
   $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-  $mutex = [System.Threading.Mutex]::new($false, "Local\CodexDreamSkin.$sid.Operation")
+  $rootName = [IO.Path]::GetFullPath($StateRoot).TrimEnd('\').ToUpperInvariant()
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($rootName))).Replace('-', '') }
+  finally { $sha.Dispose() }
+  return [Threading.Mutex]::new($false, "Local\CodexDreamSkin.$sid.$key.$Purpose")
+}
+
+function Enter-DreamSkinOperationLock {
+  param([string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'), [string]$Purpose = 'Operation', [switch]$Optional)
+  $mutex = New-DreamSkinMutex $StateRoot $Purpose
   $acquired = $false
   try {
     $acquired = $mutex.WaitOne(0)
@@ -11,6 +21,7 @@ function Enter-DreamSkinOperationLock {
   }
   if (-not $acquired) {
     $mutex.Dispose()
+    if ($Optional) { return $null }
     throw 'Another Codex Dream Skin install, start, restore, or verify operation is already running.'
   }
   return $mutex
@@ -48,63 +59,8 @@ function Test-DreamSkinPathWithin {
   }
 }
 
-<#
-  Unpack a zip without Expand-Archive.
-
-  Expand-Archive is not safe to use here. Which implementation runs depends on
-  the module path the process happens to inherit: a Windows PowerShell 5.1
-  process that sees a PowerShell 7 module folder first loads the PowerShell 7
-  build of Microsoft.PowerShell.Archive, and that build unpacks through a
-  three-argument ZipFileExtensions.ExtractToDirectory that .NET Framework does
-  not have. The install then died with "cannot find an overload for
-  ExtractToDirectory and the argument count 3", and the market install failed
-  for everyone whose session inherited such a path.
-
-  ZipFileExtensions.ExtractToFile(ZipArchive, String, Boolean) exists in every
-  .NET Framework since 4.5 and in .NET Core, so unpacking entry by entry works
-  the same on both. Entries that would land outside the target folder are
-  refused: the packages come from the network, and a zip must never be able to
-  write outside the folder it was unpacked into.
-#>
-function Expand-DreamSkinArchive {
-  param(
-    [Parameter(Mandatory = $true)][string]$Path,
-    [Parameter(Mandatory = $true)][string]$Destination
-  )
-  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "archive not found: $Path" }
-
-  try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue } catch {}
-
-  $root = [System.IO.Path]::GetFullPath($Destination)
-  New-Item -ItemType Directory -Force -Path $root | Out-Null
-
-  $archive = $null
-  try {
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
-    foreach ($entry in $archive.Entries) {
-      $name = ($entry.FullName -replace '\\', '/').TrimStart('/')
-      if (-not $name) { continue }
-      if ($name -match '^[A-Za-z]:') { throw "archive entry has an absolute path: $($entry.FullName)" }
-
-      $target = [System.IO.Path]::GetFullPath((Join-Path $root ($name -replace '/', '\')))
-      if (-not (Test-DreamSkinPathWithin -Path $target -Root $root)) {
-        throw "archive entry would land outside the target folder: $($entry.FullName)"
-      }
-
-      if ($name.EndsWith('/')) {
-        New-Item -ItemType Directory -Force -Path $target | Out-Null
-        continue
-      }
-      $parent = Split-Path -Parent $target
-      if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
-      }
-      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
-    }
-  } finally {
-    if ($archive) { $archive.Dispose() }
-  }
-}
+. (Join-Path $PSScriptRoot 'theme-import.ps1')
+. (Join-Path $PSScriptRoot 'lifecycle.ps1')
 
 function Get-DreamSkinRuntimeEnginePaths {
   param([string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'))
@@ -355,25 +311,41 @@ function Invoke-DreamSkinNative {
   }
 }
 
+# The worker passes its own executable to each child. Do not guess a Bun
+# installation from PATH or rely on another user's running Magpie process.
+function Get-DreamSkinHostRuntimePath {
+  $runtime = $env:CODEX_DREAM_SKIN_RUNTIME
+  if ($runtime -match '^[a-z]:[\\/]' -and
+      [IO.Path]::GetFileName($runtime) -in @('magpie-bun.exe', 'bun.exe', 'node.exe') -and
+      (Test-Path -LiteralPath $runtime -PathType Leaf)) {
+    return [IO.Path]::GetFullPath($runtime)
+  }
+}
+
 function Get-DreamSkinNodeRuntime {
   param([int]$MinimumMajor = 22)
 
-  $command = Get-Command node.exe -ErrorAction SilentlyContinue
-  if (-not $command) { $command = Get-Command node -ErrorAction SilentlyContinue }
-  if (-not $command) { throw "Node.js $MinimumMajor or newer is required and was not found in PATH." }
-  $versionProbe = Invoke-DreamSkinNative -FilePath $command.Source -ArgumentList @('-p', 'process.versions.node') -DiscardStderr
-  $version = ($versionProbe.Output -join '').Trim()
-  if ($versionProbe.ExitCode -ne 0 -or -not $version) { throw 'The Node.js runtime could not be validated.' }
-  $pathProbe = Invoke-DreamSkinNative -FilePath $command.Source -ArgumentList @('-p', 'process.execPath') -DiscardStderr
-  $runtimePath = ($pathProbe.Output -join '').Trim()
-  if ($pathProbe.ExitCode -ne 0 -or -not $runtimePath -or -not (Test-Path -LiteralPath $runtimePath)) {
-    throw 'The Node.js executable path could not be validated.'
+  # A bootstrap validates several images per theme. Probe once per script,
+  # keeping the executable path out of the console's legacy code page.
+  if ($script:DreamSkinRuntime -and $script:DreamSkinRuntime.Major -ge $MinimumMajor) {
+    return $script:DreamSkinRuntime
   }
-  $major = 0
-  if (-not [int]::TryParse(($version -split '\.')[0], [ref]$major) -or $major -lt $MinimumMajor) {
-    throw "Node.js $MinimumMajor or newer is required; found $version at $runtimePath."
+  $command = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  $expression = 'JSON.stringify({version:process.versions.node,bun:process.versions.bun,ws:typeof WebSocket,http:typeof fetch})'
+  foreach ($candidate in @($command.Source, (Get-DreamSkinHostRuntimePath))) {
+    if (-not $candidate) { continue }
+    try {
+      $probe = Invoke-DreamSkinNative -FilePath $candidate -ArgumentList @('-p', $expression) -DiscardStderr
+      if ($probe.ExitCode -ne 0) { continue }
+      $info = ($probe.Output -join '') | ConvertFrom-Json -ErrorAction Stop
+      if ($info.ws -ne 'function' -or $info.http -ne 'function') { continue }
+      $major = [int]($info.version -split '\.')[0]
+      if (-not $info.bun -and $major -lt $MinimumMajor) { continue }
+      $script:DreamSkinRuntime = [pscustomobject]@{ Path = $candidate; Version = $info.version; Major = $major }
+      return $script:DreamSkinRuntime
+    } catch { continue }
   }
-  return [pscustomobject]@{ Path = $runtimePath; Version = $version; Major = $major }
+  throw "No compatible runtime found. Enable the plugin in Magpie or install Node.js $MinimumMajor or newer."
 }
 
 function ConvertTo-DreamSkinCodexInstall {
@@ -776,7 +748,7 @@ function Get-DreamSkinProcessStartedAt {
 }
 
 function Stop-DreamSkinRecordedInjector {
-  param([AllowNull()][object]$State)
+  param([AllowNull()][object]$State, [string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'))
   if ($null -eq $State -or -not $State.injectorPid) { return $true }
   $processId = [int]$State.injectorPid
   $process = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
@@ -794,7 +766,7 @@ function Stop-DreamSkinRecordedInjector {
   if (-not $processPath -or -not $commandLine) {
     throw "The recorded injector PID $processId is running, but its identity cannot be inspected. State was preserved."
   }
-  $isNodeExecutable = [System.IO.Path]::GetFileName("$processPath") -ieq 'node.exe'
+  $isNodeExecutable = [System.IO.Path]::GetFileName("$processPath") -in @('node.exe','magpie-bun.exe','bun.exe')
   $nodeMatches = -not $State.nodePath -or
     (Test-DreamSkinPathEqual -Left $processPath -Right "$($State.nodePath)")
   $injectorMatches = [bool]($expectedInjector -and
@@ -818,11 +790,7 @@ function Stop-DreamSkinRecordedInjector {
     throw "The recorded injector PID $processId is running, but its visible identity does not match the saved Dream Skin process. State was preserved."
   }
 
-  Stop-Process -Id $processId -Force -ErrorAction Stop
-  try { Wait-Process -Id $processId -Timeout 5 -ErrorAction Stop } catch {}
-  if (Get-Process -Id $processId -ErrorAction SilentlyContinue) {
-    throw "The recorded Dream Skin injector did not stop: PID $processId"
-  }
+  Stop-DreamSkinHelper $process $StateRoot
   return $true
 }
 

@@ -4,9 +4,10 @@
 // children a Windows PowerShell module path instead.
 
 import assert from "node:assert";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { desktopModulePath } from "../psenv.mjs";
+import { applyDesktopModulePath, desktopModulePath } from "../psenv.mjs";
 
 let failures = 0;
 function check(name, fn) {
@@ -67,6 +68,24 @@ check("a user module folder of its own is kept", () => {
     PSModulePath: `${path.join("C:", "Users", "hp", "MyModules")};${ps7Style}`,
   }).split(";");
   assert.ok(result.includes(path.join("C:", "Users", "hp", "MyModules")), result.join(" | "));
+});
+
+check("applyDesktopModulePath updates the process environment used by children", () => {
+  const before = process.env.PSModulePath;
+  try {
+    process.env.PSModulePath = ps7Style;
+    applyDesktopModulePath(process.env);
+    const out = spawnSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+      "[Console]::Out.WriteLine($env:PSModulePath)",
+    ], { encoding: "utf8", timeout: 20000, windowsHide: true });
+    const value = (out.stdout || "").trim();
+    assert.ok(value && !/Documents[\\/]PowerShell[\\/]Modules/i.test(value), value || out.stderr);
+    assert.ok(/WindowsPowerShell[\\/]/i.test(value), value || out.stderr);
+  } finally {
+    if (before === undefined) delete process.env.PSModulePath;
+    else process.env.PSModulePath = before;
+  }
 });
 
 console.log(failures === 0 ? "  all checks passed" : `  ${failures} check(s) failed`);

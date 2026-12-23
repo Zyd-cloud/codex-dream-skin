@@ -6,8 +6,8 @@
 # the page stays frozen (stale state.js) until the user happens to click the
 # plugin again -- sometimes for hours. This watchdog closes that gap.
 #
-# It is launched DETACHED by the worker after the worker wins its lock, so it
-# outlives the worker. It revives a worker only when the process is genuinely
+# The worker starts this helper after it wins the lock. The guardian has an
+# independent lifetime. It revives a worker only when the process is genuinely
 # gone. A worker that is alive but quiet is busy -- a long PowerShell call
 # blocks its event loop, so the heartbeat cannot beat while it works -- and
 # for that case the guardian beats for it instead of starting a second one.
@@ -18,6 +18,7 @@
 # well, only when it actually revives a dead worker or hits an error.
 
 param(
+  [Parameter(Mandatory = $true)][string]$WorkerRoot,
   [int]$IntervalSeconds = 20,
   # How long the lock file may go without a beat before the guardian beats it
   # for the worker.
@@ -38,25 +39,31 @@ function Write-Log {
   } catch {}
 }
 
-# Only one guardian per machine.
-$mutex = New-Object System.Threading.Mutex($false, 'Local\CodexDreamSkinWorkerGuardian')
-if (-not $mutex.WaitOne(0)) { $mutex.Dispose(); exit 0 }
+. (Join-Path $PSScriptRoot 'common-windows.ps1')
+if (Test-DreamSkinRemoved $StateRoot) { exit 0 }
+$mutex = Enter-DreamSkinOperationLock -StateRoot $StateRoot -Purpose Guardian -Optional
+if (-not $mutex) { exit 0 }
 
 function Get-WorkerInfo {
   if (-not (Test-Path -LiteralPath $pidFile -PathType Leaf)) { return $null }
   try { return Get-Content -LiteralPath $pidFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
 }
 
-function Test-PidAlive {
+function Get-WorkerIdentity {
   param([int]$ProcessId)
-  if ($ProcessId -le 0) { return $false }
-  $p = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
-  if (-not $p) { return $false }
-  # A recycled PID is not our worker unless the command line still matches.
-  return [bool]($p.CommandLine -like '*worker.mjs*')
+  if ($ProcessId -le 0) { return 'unknown' }
+  try {
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
+    if (-not $p) { return 'gone' }
+    if (-not $p.CommandLine) { return 'unknown' }
+    if (Test-DreamSkinHelper $p $StateRoot worker $WorkerRoot) { return 'match' }
+    return 'mismatch'
+  } catch { return 'unknown' }
 }
 
 function Find-Bun {
+  $runtime = Get-DreamSkinHostRuntimePath
+  if ($runtime) { return $runtime }
   # The worker runs under magpie's bundled bun. Prefer the one already running
   # a worker/plugin so the runtime matches exactly; fall back to a glob.
   try {
@@ -74,22 +81,31 @@ function Find-Bun {
 }
 
 try {
+  $missingTicks = 0
+  $revivedPid = 0
   while ($true) {
+    if (Test-DreamSkinRemoved $StateRoot) { break }
     $info = Get-WorkerInfo
     $revive = $false
 
     if (-not $info) {
       # No lock file at all: only revive if a worker was known before. A fresh
       # install with no worker is magpie's job to start, not ours.
+      # A clean uninstall removes the lock and stops the worker, so leave after
+      # a few quiet checks instead of staying resident forever.
+      $missingTicks += 1
+      if ($missingTicks -ge 6) { break }
       Start-Sleep -Seconds $IntervalSeconds
       continue
     }
+    $missingTicks = 0
 
+    if (-not (Test-DreamSkinPathEqual $info.root $WorkerRoot)) { break }
     $age = (Get-Date) - (Get-Item -LiteralPath $pidFile).LastWriteTime
-    $alive = Test-PidAlive -ProcessId ([int]$info.pid)
-    if (-not $alive) {
+    $identity = Get-WorkerIdentity -ProcessId ([int]$info.pid)
+    if ($identity -eq 'gone' -or ($identity -eq 'mismatch' -and $age.TotalSeconds -gt $StaleSeconds)) {
       $revive = $true
-    } elseif ($age.TotalSeconds -gt $StaleSeconds) {
+    } elseif ($identity -eq 'match' -and $age.TotalSeconds -gt $StaleSeconds) {
       # The lock file went quiet, but the worker is still running. It is
       # probably busy: the heartbeat is a timer, and a long PowerShell call
       # blocks the worker's event loop, so it cannot beat while it works.
@@ -102,8 +118,11 @@ try {
     }
 
     if ($revive) {
-      $root = if ($info.root) { "$($info.root)" } else { $null }
-      $worker = if ($root) { Join-Path $root 'worker.mjs' } else { $null }
+      # Stop if the package disappeared or the last attempt did not claim the
+      # lock. Magpie can start the registered copy after an update.
+      if ($revivedPid -eq $info.pid) { break }
+      $worker = Join-Path $WorkerRoot 'worker.mjs'
+      if (-not (Test-Path -LiteralPath $worker -PathType Leaf)) { break }
       $bun = Find-Bun
       if (-not $bun -or -not $worker -or -not (Test-Path -LiteralPath $worker -PathType Leaf)) {
         Write-Log "revive skipped: bun or worker.mjs unavailable (bun=$bun worker=$worker)"
@@ -111,16 +130,14 @@ try {
         continue
       }
 
-      # Clear the stale lock so claimWorkerSlot can take it cleanly. The worker
-      # also self-heals a dead holder, but removing it here avoids one lost tick.
-      $holderAlive = Test-PidAlive -ProcessId ([int]$info.pid)
-      if (-not $holderAlive) {
-        try { Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue } catch {}
-      }
-
+      # The new worker rechecks ownership and reclaims the lock itself.
+      if (Test-DreamSkinRemoved $StateRoot) { break }
       try {
         $env:CODEX_DREAM_SKIN_WORKER = '1'
-        $p = Start-Process -FilePath $bun -ArgumentList @($worker) -PassThru -WindowStyle Hidden
+        $env:CODEX_DREAM_SKIN_ROOT = $StateRoot
+        $line = ConvertTo-DreamSkinArgumentLine @($worker,'--state-root',$StateRoot)
+        $p = Start-Process -FilePath $bun -ArgumentList $line -PassThru -WindowStyle Hidden
+        $revivedPid = $info.pid
         # Drop the dead worker's liveness marker too, otherwise the health pass
         # counts two "live" workers for up to its 10-minute interval and logs a
         # false alarm. The new worker writes its own marker on the first beat.

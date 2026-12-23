@@ -16,12 +16,14 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { download, fetchJson, LIMIT } from "./netguard.mjs";
+import { installation, missingTracker, registrationFile } from "./installation.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { applyDesktopModulePath } from "./psenv.mjs";
-import { isWorkerProcess, processExists, touchLockFile } from "./proclive.mjs";
+import { readLock, resolveLockState, touchLockFile } from "./proclive.mjs";
 
 // Every PowerShell this worker starts inherits the module path of whatever
 // started it. Left alone, that can put the PowerShell 7 module folders in
@@ -29,22 +31,23 @@ import { isWorkerProcess, processExists, touchLockFile } from "./proclive.mjs";
 // that need .NET Core. Fixing it once, here, covers the worker and every
 // script it spawns.
 applyDesktopModulePath();
+// Pass the exact runtime of this worker to every child, including the guard.
+// Magpie ships Bun even when the user has never installed Node.js.
+process.env.CODEX_DREAM_SKIN_RUNTIME = process.execPath;
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // Derive the state root from LOCALAPPDATA when it is there: a preview host runs
 // with a redirected environment, and homedir() then points somewhere the engine
 // is not, which surfaced as "missing helper: control-dream-skin.ps1".
 const STATE_ROOT =
-  process.env.CODEX_DREAM_SKIN_ROOT
+  (process.argv[2] === "--state-root" && process.argv[3])
+  || process.env.CODEX_DREAM_SKIN_ROOT
   || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "CodexDreamSkin");
 const ENGINE = path.join(STATE_ROOT, "engine");
 const PAGE_DIR = path.join(ROOT, "page");
 const PREVIEW_DIR = path.join(PAGE_DIR, "previews");
-const CONFIG_DIR = path.join(
-  process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
-  "magpie",
-);
-const PLUGINS_JSON = path.join(CONFIG_DIR, "plugins.json");
+const PLUGINS_JSON = registrationFile(ROOT);
+const REMOVED = path.join(STATE_ROOT, "uninstalled.json");
 const LOG_FILE = path.join(STATE_ROOT, "plugin-autostart.log");
 const PID_FILE = path.join(STATE_ROOT, "worker.pid");
 const BOOTSTRAP_MARKER = path.join(STATE_ROOT, "bootstrap.json");
@@ -60,10 +63,18 @@ const STATE_REFRESH_MS = 30_000;
 const MARKET_AUTO_REFRESH_MS = 6 * 60 * 60 * 1000;
 const BOOTSTRAP_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const CLAIM_STALE_MS = 90_000;
+// A Magpie plugin update can briefly remove the entry while it swaps files.
+// Only treat the plugin as uninstalled after it stays absent for two minutes.
+const PLUGIN_MISSING_GRACE_MS = 120_000;
 const HEALTH_INTERVAL_MS =
   Number(process.env.CODEX_DREAM_SKIN_HEALTH_MS) || 10 * 60 * 1000;
 const HEALTH_DAILY_MS = 24 * 60 * 60 * 1000;
 const WORKER_FRESH_MS = 60_000;
+
+const missingTooLong = missingTracker(PLUGIN_MISSING_GRACE_MS);
+let addedAt;
+let deactivating = false;
+const stopped = () => deactivating || fs.existsSync(REMOVED);
 // The one place the CDP port is decided. Everything that opens or probes it —
 // the launch flags, the injector watcher, the supervisor and the status probe —
 // is handed this value, so changing the port means changing one line (or setting
@@ -314,33 +325,33 @@ function ensurePreviews(themes) {
   if (!themes.some((t) => !t.preview)) return;
   const result = control("refresh-previews", [], 120000);
   if (result?.generated > 0) log(`generated ${result.generated} theme preview(s)`);
+  return result?.generated > 0;
 }
 
 function readOptions() {
-  try {
-    const doc = JSON.parse(fs.readFileSync(PLUGINS_JSON, "utf8"));
-    const entry = (Array.isArray(doc.plugins) ? doc.plugins : []).find((p) => {
-      if (!p || typeof p.spec !== "string") return false;
-      // A github: spec is installed under node_modules by package name, so its
-      // resolved path never equals ROOT. The old path-only match made the
-      // installed worker read {} forever: every switch request was invisible.
-      if (/^github:/i.test(p.spec)) {
-        const specName = path.basename(p.spec).toLowerCase().replace(/#.*$/, "");
-        return specName === path.basename(ROOT).toLowerCase();
-      }
-      try { return path.resolve(p.spec).toLowerCase() === path.resolve(ROOT).toLowerCase(); } catch { return false; }
-    });
-    return (entry && typeof entry.options === "object" && entry.options) || {};
-  } catch {
-    return {};
+  if (stopped()) { stopTasks(); return null; }
+  const registration = installation(PLUGINS_JSON, ROOT);
+  if (registration.state === "replaced") {
+    log("another plugin directory is now active; releasing the old worker");
+    stopTasks();
+    return null;
   }
+  if (missingTooLong(registration.state)) { deactivateAfterUninstall(); return null; }
+  if (registration.state !== "active") return null;
+  addedAt = registration.entry.addedAt;
+  return registration.entry.options || {};
 }
 
-function fetchJson(url, timeoutMs = 4000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  return fetch(url, { signal: controller.signal }).then((r) => r.json())
-    .finally(() => clearTimeout(timer));
+const shutdown = new AbortController();
+const networkSignal = (timeout = 20000) => AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeout)]);
+const timers = new Set();
+function schedule(fn, ms, repeat = false) {
+  const timer = (repeat ? setInterval : setTimeout)(() => {
+    if (!repeat) timers.delete(timer);
+    if (!deactivating) fn();
+  }, ms);
+  timers.add(timer);
+  return timer;
 }
 
 function runPs(script, args, timeoutMs = 120000) {
@@ -369,7 +380,7 @@ function runPs(script, args, timeoutMs = 120000) {
 }
 
 function control(action, extra = [], timeoutMs = 120000, withStatus = false) {
-  const args = ["-Action", action, "-PreviewDir", PREVIEW_DIR, "-Port", String(PORT), ...extra];
+  const args = ["-Action", action, "-StateRoot", STATE_ROOT, "-PreviewDir", PREVIEW_DIR, "-Port", String(PORT), ...extra];
   // -WithStatus folds the status read into this call. Asking separately costs a
   // second PowerShell startup (~1.6 s) for data this action already touched.
   if (withStatus) args.push("-WithStatus");
@@ -378,24 +389,8 @@ function control(action, extra = [], timeoutMs = 120000, withStatus = false) {
 
 // --- 1. bootstrap -----------------------------------------------------------
 
-/**
- * A cheap fingerprint of a directory tree: relative path plus size, for every
- * file. Good enough to answer "is the deployed copy the one I ship?".
- */
-function treeManifest(dir) {
-  const parts = [];
-  const walk = (current, prefix) => {
-    let entries;
-    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      const full = path.join(current, entry.name);
-      const key = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) walk(full, key);
-      else { try { parts.push(`${key}:${fs.statSync(full).size}`); } catch {} }
-    }
-  };
-  walk(dir, "");
-  return parts.join("|");
+function fileDigest(file) {
+  return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
 /** Copy files that differ, writing beside the target and renaming into place. */
@@ -412,7 +407,7 @@ function syncTree(source, target) {
       try {
         const sourceSize = fs.statSync(from).size;
         let same = false;
-        try { same = fs.statSync(to).size === sourceSize; } catch {}
+        try { same = fs.statSync(to).size === sourceSize && fileDigest(from) === fileDigest(to); } catch {}
         if (same) continue;
         // Atomic replace: the injector supervisor may be starting a process
         // that reads this file, and it must never see a half-written one.
@@ -439,8 +434,16 @@ function syncEngine() {
   const source = path.join(ROOT, "engine");
   if (!fs.existsSync(path.join(source, "scripts", "injector.mjs"))) return;
   try {
-    if (treeManifest(source) === treeManifest(ENGINE)) return;
     const copied = syncTree(source, ENGINE);
+    // A cached bootstrap can be hours old on update. Refresh the launcher
+    // without recreating shortcuts or changing settings.
+    for (const name of ["launch-codex.ps1", "launch-codex-hidden.vbs"]) {
+      const from = path.join(ROOT, "launcher", name);
+      const to = path.join(STATE_ROOT, name);
+      if (!fs.existsSync(from) || (fs.existsSync(to) && fileDigest(from) === fileDigest(to))) continue;
+      fs.copyFileSync(from, to + ".incoming");
+      fs.renameSync(to + ".incoming", to);
+    }
     if (copied > 0) log(`engine synced from the plugin (${copied} file(s) updated)`);
   } catch (error) {
     log(`engine sync failed: ${error?.message ?? error}`);
@@ -451,12 +454,14 @@ function bootstrapNeeded() {
   if (!fs.existsSync(path.join(ENGINE, "scripts", "injector.mjs"))) return true;
   try {
     const marker = JSON.parse(fs.readFileSync(BOOTSTRAP_MARKER, "utf8"));
-    if (typeof marker.at === "number" && Date.now() - marker.at < BOOTSTRAP_MAX_AGE_MS) return false;
+    if (typeof marker.at === "number" && Date.now() - marker.at < BOOTSTRAP_MAX_AGE_MS &&
+        fs.existsSync(path.join(STATE_ROOT, "active-theme", "theme.json"))) return false;
   } catch {}
   return true;
 }
 
 function bootstrap() {
+  if (stopped()) return;
   if (!bootstrapNeeded()) return { ok: true, cached: true };
   const result = runPs("bootstrap-dream-skin.ps1", [
     "-EngineRoot", ENGINE,
@@ -478,6 +483,29 @@ function bootstrap() {
   return result;
 }
 
+// A failed first run must not launch Codex or look like an empty, working
+// library. Keep polling the registration so refresh and uninstall still work.
+let setupError = "";
+let nextSetupCheck = 0;
+function setup() {
+  const result = bootstrap();
+  if (stopped()) return;
+  setupError = result?.ok ? "" : result?.error || "首次配置失败";
+  nextSetupCheck = Date.now() + (setupError ? 60_000 : BOOTSTRAP_MAX_AGE_MS);
+  if (setupError) {
+    publish({ id: "", ok: false, error: setupError, state: buildState() });
+    return;
+  }
+  pruneIfDue();
+  supervise();
+  startHelper("watch-codex", ["-Port", String(PORT)]);
+  const snapshot = buildState();
+  publish({ id: "", ok: snapshot.ok !== false, error: snapshot.error, state: snapshot });
+  pruneOrphanPreviews(snapshot.themes);
+  if (ensurePreviews(snapshot.themes)) publish({ id: "", ok: true, state: buildState() });
+  lastPublishAt = Date.now();
+}
+
 // --- 2. supervision ---------------------------------------------------------
 
 const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -490,6 +518,7 @@ let lastPruneAt = 0;
  * cannot race a switch that just wrote one.
  */
 function pruneIfDue() {
+  if (setupError) return;
   if (Date.now() - lastPruneAt < PRUNE_INTERVAL_MS) return;
   lastPruneAt = Date.now();
   const result = control("prune", [], 120000);
@@ -500,6 +529,7 @@ function pruneIfDue() {
 }
 
 let superviseInFlight = false;
+let supervisor = null;
 
 /**
  * Keep the injector alive, without blocking the command loop.
@@ -513,18 +543,19 @@ let superviseInFlight = false;
  * just exits — but the in-flight flag keeps us from piling up processes anyway.
  */
 function supervise() {
-  if (superviseInFlight) return;
+  if (setupError || superviseInFlight || stopped()) return;
   const script = path.join(ENGINE, "scripts", "ensure-injector.ps1");
   if (!fs.existsSync(script)) return;
   superviseInFlight = true;
   try {
     const child = spawn("powershell.exe", [
       "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-      "-File", script, "-Port", String(PORT),
+      "-File", script, "-StateRoot", STATE_ROOT, "-Port", String(PORT),
     ], { stdio: "ignore", windowsHide: true });
     // Without a watchdog a single hung PowerShell would leave the flag set for
     // the life of the worker, and supervision would stop silently.
-    const watchdog = setTimeout(() => {
+    supervisor = child;
+    const watchdog = schedule(() => {
       try { child.kill(); } catch {}
       superviseInFlight = false;
       log("supervise watchdog: a run did not return, cleared it");
@@ -532,6 +563,9 @@ function supervise() {
     watchdog.unref?.();
     const clear = () => {
       clearTimeout(watchdog);
+      timers.delete(watchdog);
+      if (supervisor !== child) return;
+      supervisor = null;
       superviseInFlight = false;
     };
     child.on("exit", clear);
@@ -545,17 +579,22 @@ function supervise() {
   }
 }
 
-function startWatcher() {
-  const script = path.join(ENGINE, "scripts", "watch-codex.ps1");
+// The worker is already independent of Magpie. On Windows, starting another
+// detached console for powershell.exe can exit before it reads -File. Use a
+// normal hidden child and unref it so it does not delay worker shutdown.
+function startHelper(name, args) {
+  if (stopped()) return;
+  const script = path.join(ENGINE, "scripts", name + ".ps1");
   if (!fs.existsSync(script)) return;
   try {
-    spawn("powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-       "-File", script, "-Port", String(PORT)],
-      { detached: true, stdio: "ignore", windowsHide: true }).unref();
-  } catch (error) {
-    log(`watcher failed: ${error?.message ?? error}`);
-  }
+    const child = spawn("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+      "-File", script, "-StateRoot", STATE_ROOT, ...args,
+    ], { stdio: "ignore", windowsHide: true });
+    child.on("error", error => log(name + " failed: " + error.message));
+    child.on("exit", code => { if (code && !stopped()) log(name + " exited with code " + code); });
+    child.unref();
+  } catch (error) { log(name + " failed: " + error.message); }
 }
 
 // --- 3. the page ------------------------------------------------------------
@@ -583,7 +622,7 @@ function loadMarketCache() {
 }
 
 function saveMarketCache() {
-  if (!marketCache) return;
+  if (stopped() || !marketCache) return;
   try {
     fs.mkdirSync(STATE_ROOT, { recursive: true });
     const target = MARKET_FILE;
@@ -597,6 +636,7 @@ function saveMarketCache() {
 }
 
 function buildState(statusOverride) {
+  if (setupError) return { ok: false, error: setupError, themes: [], market: [] };
   const status = statusOverride || control("status", [], 60000);
   if (!status || status.ok === false) {
     return { ok: false, error: status?.error || "status unavailable", themes: [] };
@@ -614,12 +654,14 @@ function buildState(statusOverride) {
   // a preview recorded in market.json can still be gone (folder moved, previews
   // cleared). Handing the page a name for a missing file broke the grid and,
   // because the entry claimed a preview, stopped it from being re-requested.
-  let previewFiles = null;
+  let previewFiles = new Set();
   try { previewFiles = new Set(fs.readdirSync(PREVIEW_DIR)); } catch {}
   const market = loadMarketCache().map((entry) => {
-    const preview = entry.preview && (!previewFiles || previewFiles.has(entry.preview))
-      ? entry.preview
-      : "";
+    // Repair missing cache fields and invalidate deleted files in the shared
+    // entry as well. Otherwise a later thumbnail request incorrectly skips it.
+    const cachedName = thumbnailName(String(entry.themeId || entry.id));
+    entry.preview = previewFiles.has(cachedName) ? cachedName : "";
+    const preview = entry.preview || "";
     return {
       ...entry,
       preview,
@@ -644,7 +686,11 @@ function buildState(statusOverride) {
   return snapshot;
 }
 
+// A background refresh can win the race with the next page poll. Carry the
+// latest interactive reply into those snapshots until another command lands.
+let latestReply = null;
 function publish(payload) {
+  if (stopped()) return false;
   try {
     fs.mkdirSync(PAGE_DIR, { recursive: true });
     const target = path.join(PAGE_DIR, "state.js");
@@ -652,7 +698,11 @@ function publish(payload) {
     // `rev` lets the page tell "this is a new snapshot" from "the same one,
     // read again". Without it the page rebuilt every card every poll, which
     // threw away and re-created every <img> twice a second.
-    const body = { ...payload, rev: ++publishRev };
+    if (payload.id) {
+      const { id, ok, message, error } = payload;
+      latestReply = { id, ok, message, error };
+    }
+    const body = { ...payload, ...latestReply, rev: ++publishRev };
     fs.writeFileSync(temp, `globalThis.__DREAM_SKIN_STATE__ = ${JSON.stringify(body)};\n`, "utf8");
     fs.renameSync(temp, target);   // atomic: the page never reads a half file
     return true;
@@ -715,6 +765,16 @@ function finishClaim(id, action, outcome) {
 // The community market Codex++ itself uses. 863 themes at the time of writing;
 // it is paginated and capped the way Codex++ caps it.
 const COMMUNITY_API = "https://api.dreamskin.cc";
+
+function isSafeVersionId(value) {
+  return typeof value === "string" && /^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$/.test(value);
+}
+
+function isSafeThemeId(value) {
+  if (typeof value !== "string" || !value || value.length > 100) return false;
+  if (value === "." || value === ".." || value.endsWith(".") || value.endsWith(" ")) return false;
+  return !/[\\/:*?"<>|\x00-\x1f\x7f]/.test(value);
+}
 const MARKET_PAGE = 48;
 const MARKET_LIMIT = 500;
 const THUMBNAIL_BUDGET = 72;      // how many previews to fetch after a load
@@ -724,17 +784,17 @@ async function fetchCatalog() {
   const items = [];
   let offset = 0;
   let total = Infinity;
-  while (items.length < MARKET_LIMIT && offset < total) {
-    const res = await fetch(
+  while (items.length < MARKET_LIMIT && offset < Math.min(total, MARKET_LIMIT)) {
+    const page = await fetchJson(
       `${COMMUNITY_API}/v1/themes?limit=${MARKET_PAGE}&offset=${offset}&sort=recent`,
-      { signal: AbortSignal.timeout(20000) },
+      LIMIT.catalog, networkSignal(),
     );
-    if (!res.ok) throw new Error(`catalog HTTP ${res.status}`);
-    const page = await res.json();
     total = Number(page.total) || 0;
     const batch = Array.isArray(page.items) ? page.items : [];
     if (!batch.length) break;
-    items.push(...batch);
+    for (const item of batch.slice(0, MARKET_PAGE)) {
+      if (isSafeVersionId(item?.id) && (!item.themeId || isSafeThemeId(item.themeId))) items.push(item);
+    }
     offset += batch.length;
   }
   return { total, items: items.slice(0, MARKET_LIMIT) };
@@ -777,35 +837,16 @@ async function downloadThumbnails(queue) {
   log(`thumbnail diagnostics: start queue=${queue.length}`);
   let index = 0;
   let added = 0;
-  let ok = 0;
-  let nonImage = 0;
-  let invalid = 0;
   let failed = 0;
   const runner = async () => {
-    while (index < queue.length) {
+    while (!deactivating && index < queue.length) {
       const entry = queue[index++];
       try {
-        const res = await fetch(
-          `${COMMUNITY_API}/v1/themes/${entry.id}/preview/thumbnail`,
-          { signal: AbortSignal.timeout(20000) },
-        );
-        if (!res.ok) { failed += 1; continue; }
-        // A CDN error page is often well over 512 bytes, and writing one as a
-        // .jpg would produce a corrupt preview that then "exists" forever — the
-        // entry is only retried while it has no preview at all.
-        const type = (res.headers.get("content-type") || "").toLowerCase();
-        if (!type.startsWith("image/")) { nonImage += 1; continue; }
-        const bytes = Buffer.from(await res.arrayBuffer());
-        if (bytes.length < 512) { invalid += 1; continue; }
-        // JPEG magic: catches an HTML body served with an image content type.
-        if (bytes[0] !== 0xFF || bytes[1] !== 0xD8 || bytes[2] !== 0xFF) {
-          invalid += 1;
-          continue;
-        }
-        ok += 1;
+        if (!isSafeVersionId(entry.id)) continue;
         const name = thumbnailName(entry.themeId || entry.id);
         fs.mkdirSync(PREVIEW_DIR, { recursive: true });
-        fs.writeFileSync(path.join(PREVIEW_DIR, name), bytes);
+        await download(COMMUNITY_API + "/v1/themes/" + entry.id + "/preview/thumbnail",
+          path.join(PREVIEW_DIR, name), { kind: "thumbnail", signal: networkSignal() });
         entry.preview = name;
         added += 1;
       } catch {
@@ -816,14 +857,15 @@ async function downloadThumbnails(queue) {
   };
   await Promise.all(Array.from({ length: THUMBNAIL_CONCURRENCY }, runner));
   if (queue.length > 0 && added === 0) {
-    log(`thumbnail diagnostics: ok=${ok} http/failed=${failed} non-image=${nonImage} invalid=${invalid}`);
+    log(`thumbnail diagnostics: failed=${failed}`);
   }
-  return added;
+  return stopped() ? 0 : added;
 }
 
 async function loadMarket() {
   try {
     const { total, items } = await fetchCatalog();
+    if (!items.length) throw new Error("未获取到有效主题");
     const local = control("list", [], 60000);
     const localIds = new Set((local?.themes || []).map((t) => t.id));
     const entries = items.map((item) => toMarketEntry(item, localIds));
@@ -840,7 +882,7 @@ async function loadMarket() {
     marketCache = entries;
     saveMarketCache();
 
-    setTimeout(() => {
+    schedule(() => {
       downloadThumbnails(entries.filter((e) => !e.preview).slice(0, THUMBNAIL_BUDGET))
         .then((added) => {
           if (added > 0) {
@@ -868,9 +910,10 @@ async function loadMarket() {
  * never disturbs the user.
  */
 async function autoRefreshMarket() {
+  if (setupError) return;
   try {
     const { items } = await fetchCatalog();
-    if (!items.length) return;
+    if (stopped() || !items.length) return;
     const previous = new Map(loadMarketCache().map((e) => [String(e.id), e]));
     let changed = 0;
     const entries = items.map((item) => {
@@ -903,6 +946,17 @@ async function autoRefreshMarket() {
  * Fetch thumbnails for specific market entries — what the page asks for when
  * 「显示更多」 or a search reveals themes that were never on screen before.
  */
+let thumbnailJob = Promise.resolve();
+function queueThumbnailRequest(request) {
+  // Serialize viewport batches, but don't let a slow image server hold the
+  // interactive command lock or overwrite the last switch acknowledgement.
+  thumbnailJob = thumbnailJob.then(async () => {
+    if (stopped()) return;
+    const outcome = await fetchThumbnailsFor(request.ids);
+    if (!stopped()) finishClaim(request.id, request.action, outcome);
+  }).catch(error => log("thumbnail request failed: " + error.message));
+}
+
 async function fetchThumbnailsFor(ids) {
   const wanted = new Set(Array.isArray(ids) ? ids.map(String) : []);
   if (!wanted.size) return { ok: false, error: "没有指定条目" };
@@ -919,6 +973,7 @@ async function fetchThumbnailsFor(ids) {
   }
 
   const added = await downloadThumbnails(queue);
+  if (stopped()) return { ok: false, error: "操作已取消" };
   saveMarketCache();
   const ready = entries.filter((e) => wanted.has(String(e.id)) && e.preview).length;
   log(`market: ${added}/${queue.length} requested thumbnails fetched (ready=${ready})`);
@@ -931,39 +986,26 @@ async function fetchThumbnailsFor(ids) {
 }
 
 async function installMarket(versionId) {
-  if (!versionId) return { ok: false, error: "缺少主题版本 id" };
+  if (!isSafeVersionId(versionId)) return { ok: false, error: "主题版本 id 无效" };
   const ticket = fs.mkdtempSync(path.join(os.tmpdir(), "dreamskin-"));
   try {
     // 1. Metadata, so the package can be verified against what was reviewed.
-    const metaRes = await fetch(`${COMMUNITY_API}/v1/themes/${versionId}`,
-      { signal: AbortSignal.timeout(20000) });
-    if (!metaRes.ok) return { ok: false, error: `元数据请求失败：HTTP ${metaRes.status}` };
-    const meta = await metaRes.json();
+    const url = COMMUNITY_API + "/v1/themes/" + versionId;
+    const meta = await fetchJson(url, LIMIT.metadata, networkSignal());
     if (meta.applyCompatible === false) {
       return { ok: false, error: "该主题是旧格式，只能在线预览" };
     }
 
     // 2. Package.
     const zipPath = path.join(ticket, "theme.zip");
-    const pkgRes = await fetch(`${COMMUNITY_API}/v1/themes/${versionId}/download`,
-      { signal: AbortSignal.timeout(120000) });
-    if (!pkgRes.ok) return { ok: false, error: `下载失败：HTTP ${pkgRes.status}` };
-    const bytes = Buffer.from(await pkgRes.arrayBuffer());
-    fs.writeFileSync(zipPath, bytes);
-
-    // 3. Same checks Codex++ makes before it trusts a package.
-    if (Number.isFinite(meta.packageBytes) && bytes.length !== meta.packageBytes) {
-      return { ok: false, error: `包大小不符（${bytes.length} ≠ ${meta.packageBytes}）` };
-    }
-    if (meta.packageSha256) {
-      const actual = createHash("sha256").update(bytes).digest("hex");
-      if (actual.toLowerCase() !== String(meta.packageSha256).toLowerCase()) {
-        return { ok: false, error: "包 SHA-256 与审核元数据不符" };
-      }
-    }
+    await download(url + "/download", zipPath, {
+      kind: "zip", signal: networkSignal(120000),
+      expectedSize: meta.packageBytes, sha256: meta.packageSha256,
+    });
 
     // 4. Install and apply.
     const themeId = meta.themeId || versionId;
+    if (!isSafeThemeId(themeId)) return { ok: false, error: "主题 id 无效" };
     const existing = control("list", [], 60000);
     if ((existing?.themes || []).some((t) => t.id === themeId)) {
       return { ok: false, error: `主题已存在：${themeId}（如需更新请先删除）` };
@@ -986,6 +1028,9 @@ async function installMarket(versionId) {
 async function handle(request) {
   const action = request.action;
   const themeId = request.themeId;
+  if (["switch", "update", "delete"].includes(action) && !isSafeThemeId(themeId)) {
+    return { ok: false, error: "主题 id 无效" };
+  }
   switch (action) {
     case "sync":
       return { ok: true, message: "" };
@@ -1021,8 +1066,6 @@ async function handle(request) {
         ? { ok: false, error: r.error || "update failed" }
         : { ok: true, message: `已更新 ${r.theme?.name || themeId}`, status: r.status };
     }
-    case "market-thumbs":
-      return await fetchThumbnailsFor(request.ids);
     case "pause": {
       const r = control("pause", [], 120000, true);
       return r.ok === false ? { ok: false, error: r.error }
@@ -1048,12 +1091,14 @@ async function handle(request) {
 }
 
 async function commandLoop() {
-  if (busy) return;
+  // Lifecycle polling must continue even while a market request awaits I/O.
+  const options = readOptions();
+  if (!options || busy) return;
   busy = true;
   try {
-    const options = readOptions();
     const request = options.request;
     const id = request && typeof request === "object" ? String(request.id || "") : "";
+    if (Date.now() >= nextSetupCheck) setup();
 
     // Refresh on a timer even while a request is parked in the options file.
     // magpie never clears that last request, so gating this on `!id` froze the
@@ -1061,18 +1106,24 @@ async function commandLoop() {
     // a second later, but the page went on showing "injector not running"
     // forever, and a theme installed from the market never showed up as
     // installed until the user clicked something else.
-    if (Date.now() - lastPublishAt >= STATE_REFRESH_MS) {
+    if (!setupError && Date.now() - lastPublishAt >= STATE_REFRESH_MS) {
       lastPublishAt = Date.now();
       publish({ id: "", ok: true, message: "", state: buildState() });
     }
 
-    if (!id) return;
+    if (!/^[a-z0-9_-]{1,128}$/i.test(id)) return;
     if (id === lastRequestId) return;
     if (!claimRequest(id, request.action)) return;
 
     lastRequestId = id;
     log(`request ${id}: ${request.action || "(none)"} ${request.themeId || ""}`);
-    const outcome = await handle(request);
+    if (setupError && request.action === "refresh") setup();
+    if (!setupError && request.action === "market-thumbs") {
+      queueThumbnailRequest(request);
+      return;
+    }
+    const outcome = setupError ? { ok: false, error: setupError } : await handle(request);
+    if (stopped()) return;
     finishClaim(id, request.action, outcome);
     lastPublishAt = Date.now();
     publish({
@@ -1091,14 +1142,6 @@ async function commandLoop() {
 
 // --- single instance --------------------------------------------------------
 
-function workerPidAlive(pid) {
-  // The pid decides whether the process is there; the command line decides
-  // whether it is one of ours. A failed probe counts as alive, because the
-  // caller's next move is to take the lock away from somebody.
-  if (!processExists(pid)) return false;
-  return isWorkerProcess(pid);
-}
-
 /**
  * Take the worker slot with an atomic exclusive create.
  *
@@ -1109,7 +1152,7 @@ function workerPidAlive(pid) {
  * process wins and the rest exit.
  */
 function claimWorkerSlot() {
-  const selfRoot = path.resolve(ROOT).toLowerCase();
+  if (stopped()) return false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       fs.mkdirSync(STATE_ROOT, { recursive: true });
@@ -1126,23 +1169,20 @@ function claimWorkerSlot() {
     } catch (error) {
       if (error?.code !== "EEXIST") return false;
 
-      let holder = null;
-      try { holder = JSON.parse(fs.readFileSync(PID_FILE, "utf8")); } catch {}
-      if (holder && Number.isInteger(holder.pid)) {
-        if (holder.pid === process.pid) return true;
-        if (workerPidAlive(holder.pid)) {
-          const holderRoot = holder.root ? path.resolve(holder.root).toLowerCase() : null;
-          if (holderRoot && holderRoot !== selfRoot) {
-            log(`retiring worker ${holder.pid}: it serves ${holder.root}, this instance is ${ROOT}`);
-            try { process.kill(holder.pid); } catch {}
-            try { fs.rmSync(PID_FILE, { force: true }); } catch {}
-            continue;
-          }
-          return false;   // a real worker owns this plugin
-        }
+      // Serialize stale-owner cleanup. A losing host must never remove a
+      // lock another worker just claimed or terminate a process by PID.
+      const gate = PID_FILE + ".reap";
+      try { fs.mkdirSync(gate); } catch {
+        try { if (Date.now() - fs.statSync(gate).mtimeMs > 60000) fs.rmdirSync(gate); } catch {}
+        return false;
       }
-      // The holder is gone; clear the stale file and try once more.
-      try { fs.rmSync(PID_FILE, { force: true }); } catch {}
+      try {
+        const holder = resolveLockState({ lockFile: PID_FILE, expectedRoot: ROOT });
+        if (holder.state === "none") continue;
+        if (holder.state !== "dead" || readLock(PID_FILE)?.pid !== holder.pid) return false;
+        fs.rmSync(PID_FILE, { force: true });
+        if (holder.pid) fs.rmSync(path.join(WORKER_DIR, holder.pid + ".json"), { force: true });
+      } finally { fs.rmdirSync(gate); }
     }
   }
   return false;
@@ -1157,6 +1197,32 @@ function releaseWorkerSlot() {
   // Drop the liveness marker too, so a clean exit does not read as "two workers
   // are running" for the next minute while the file ages out.
   try { fs.rmSync(path.join(WORKER_DIR, `${process.pid}.json`), { force: true }); } catch {}
+}
+
+/**
+ * The plugin disappeared from Magpie for longer than a normal update. Restore
+ * the stock appearance, stop the helpers, and release the lock so Magpie can
+ * uninstall without leaving a detached worker and guardian running forever.
+ */
+function stopTasks() {
+  if (deactivating) return;
+  deactivating = true;
+  shutdown.abort();
+  for (const timer of timers) { clearTimeout(timer); clearInterval(timer); }
+  timers.clear();
+  try { supervisor?.kill(); } catch {}
+  // Let in-flight promises unwind their temporary files before natural exit.
+}
+
+function deactivateAfterUninstall() {
+  if (deactivating) return;
+  stopTasks();
+  log("registration absent for two minutes; restoring the stock appearance");
+  const result = control("deactivate", addedAt ? ["-AddedAt", addedAt] : [], 60000);
+  if (!result?.ok) {
+    log("cleanup failed: " + result?.error);
+    process.exitCode = 1;
+  } else log("plugin cleanup confirmed");
 }
 
 /**
@@ -1184,9 +1250,7 @@ function touchWorkerSlot() {
   let info = null;
   try { info = JSON.parse(raw); } catch { info = null; }
   if (!info || !Number.isInteger(info.pid)) {
-    // A half-written lock file. Replace it with a good one.
-    try { fs.rmSync(PID_FILE, { force: true }); } catch {}
-    if (!claimWorkerSlot()) stopForLostSlot("the lock file was unreadable");
+    // The owner may still be writing it. Never unlink an unverified lock.
     return;
   }
   if (info.pid !== process.pid) {
@@ -1248,60 +1312,34 @@ function pruneWorkerMarkers() {
 
 // --- main -------------------------------------------------------------------
 
-if (!claimWorkerSlot()) {
-  // A live worker already owns this plugin; this spawn is redundant.
+const initialInstall = installation(PLUGINS_JSON, ROOT);
+if (stopped() || initialInstall.state !== "active" || !claimWorkerSlot()) {
+  // The worker only serves the registered installation and a single state root.
   process.exit(0);
 }
+addedAt = initialInstall.entry.addedAt;
 process.on("exit", releaseWorkerSlot);
 
 log(`worker started (pid ${process.pid})`);
 
-// Start the detached watchdog once we own the slot. It outlives this process
-// and revives us if we die between magpie host loads (the host only re-checks
-// us when the plugin page is used, which could be hours). It is idempotent: a
-// named mutex in the script keeps a single guardian even if two workers race.
-function startGuardian() {
-  const script = path.join(ENGINE, "scripts", "guard-worker.ps1");
-  if (!fs.existsSync(script)) return;
-  try {
-    spawn("powershell.exe", [
-      "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-      "-File", script, "-StateRoot", STATE_ROOT,
-    ], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-  } catch (error) {
-    log(`guardian failed: ${error?.message ?? error}`);
-  }
-}
-
 pruneInjectorArchives();
 syncEngine();   // deploys guard-worker.ps1 into ENGINE before we launch it
-startGuardian();
-bootstrap();
-pruneIfDue();
-supervise();
-startWatcher();
+startHelper("guard-worker", ["-WorkerRoot", ROOT]);
+setup();
 
 // These timers are the worker's reason to exist, so they are deliberately NOT
 // unref'd: an unref'd timer would let the process exit right after startup.
-setInterval(() => { supervise(); }, SUPERVISE_MS);
-setInterval(() => { commandLoop(); }, COMMAND_POLL_MS);
-setInterval(() => { pruneIfDue(); }, 30 * 60 * 1000);
-setInterval(() => { touchWorkerSlot(); }, HEARTBEAT_MS);
-setInterval(() => { healthTick(); }, HEALTH_INTERVAL_MS);
-// Keep the community catalog fresh without a manual click. First run is delayed
-// so startup stays fast; after that it runs on its own quiet cadence.
-setTimeout(() => { autoRefreshMarket(); }, 60_000);
-setInterval(() => { autoRefreshMarket(); }, MARKET_AUTO_REFRESH_MS);
+schedule(supervise, SUPERVISE_MS, true);
+schedule(commandLoop, COMMAND_POLL_MS, true);
+schedule(pruneIfDue, 30 * 60 * 1000, true);
+schedule(touchWorkerSlot, HEARTBEAT_MS, true);
+schedule(healthTick, HEALTH_INTERVAL_MS, true);
+schedule(autoRefreshMarket, 60_000);
+schedule(autoRefreshMarket, MARKET_AUTO_REFRESH_MS, true);
 
-const initialState = buildState();
-publish({ id: "", ok: true, message: "", state: initialState });
-lastPublishAt = Date.now();
-// Housekeeping that needs to know which themes exist right now.
-pruneOrphanPreviews(initialState.themes);
-ensurePreviews(initialState.themes);
 // Say hello with a baseline, so the first real problem has something to differ
 // against — and so the log shows the check is actually running.
 touchWorkerSlot();
 healthTick();
 
-log("worker ready");
+log(setupError ? "waiting for setup retry" : "worker ready");

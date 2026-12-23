@@ -16,29 +16,36 @@ param(
   # sessions. Pass -DurationMinutes 0 to run until stopped.
   [int]$DurationMinutes = 360,
   # Same CDP port the plugin decided; the default matches it for a manual run.
+  [string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'),
   [int]$Port = 9335
 )
 
 $ErrorActionPreference = 'Continue'
 
-$root = Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'
+. (Join-Path $PSScriptRoot 'common-windows.ps1')
+if (Test-DreamSkinRemoved $StateRoot) { exit 0 }
+$root = $StateRoot
 $watchLog = Join-Path $root 'codex-watch.log'
 $stateFile = Join-Path $root 'codex-watch-state.json'
 $pluginLog = Join-Path $root 'plugin-autostart.log'
 $injectorLog = Join-Path $root 'injector-runtime.log.err'
 
-# Only one watcher at a time.
-$mutex = New-Object System.Threading.Mutex($false, 'Local\CodexDreamSkinWatchCodex')
-if (-not $mutex.WaitOne(0)) { $mutex.Dispose(); exit }
+$mutex = Enter-DreamSkinOperationLock -StateRoot $root -Purpose Watch -Optional
+if (-not $mutex) { exit 0 }
 
 function Get-Snapshot {
   $procs = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
   $withCdp = @($procs | Where-Object { $_.CommandLine -like '*remote-debugging-port*' })
-  $injectors = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like '*injector.mjs*' })
-  $listening = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
   $main = @($withCdp | Sort-Object CreationDate | Select-Object -First 1)
 
+  # The full snapshot is used only on transitions. Avoid two expensive
+  # system queries and repeated command-line parsing on every quiet tick.
+  $mainId = if ($main.Count) { "$($main[0].ProcessId)" } else { '-' }
+  if ($last -and $procs.Count -eq $last.count -and $mainId -eq $last.main) {
+    return $last
+  }
+  $injectors = @(Get-DreamSkinHelpers $root)
+  $listening = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
   $browserId = '-'
   if ($injectors.Count) {
     $m = [regex]::Match($injectors[0].CommandLine, '--browser-id\s+([0-9a-fA-F-]{36})')
@@ -47,7 +54,7 @@ function Get-Snapshot {
 
   [pscustomobject]@{
     count     = $procs.Count
-    main      = if ($main.Count) { "$($main[0].ProcessId)" } else { '-' }
+    main      = $mainId
     cdp       = if ($listening.Count) { 'up' } else { 'down' }
     injectors = $injectors.Count
     browserId = $browserId
@@ -89,6 +96,7 @@ try {
   $last = Read-LastState
 
   while ((Get-Date) -lt $deadline) {
+    if (Test-DreamSkinRemoved $root) { break }
     $now = Get-Snapshot
 
     $changed = $false

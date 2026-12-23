@@ -461,6 +461,7 @@
     const paused = Boolean(snapshot.paused);
     const active = snapshot.active || "";
     const busy = isBusy();
+    const problem = snapshot.ok === false && snapshot.error;
 
     ui.subtitle.textContent = busy
       ? "正在切换，等这一步完成…"
@@ -468,7 +469,8 @@
         ? `${themes.length} 个本地主题${paused ? " · 当前为官方外观" : ` · 使用中：${active || "—"}`}`
         : (state ? "还没有主题，点「刷新」或从市场安装" : "正在读取状态…");
 
-    ui.status.hidden = !state;
+    if (problem) ui.subtitle.textContent = `未就绪：${problem}。修复后点「刷新」重试。`;
+    ui.status.hidden = !state || Boolean(problem);
     if (state) {
       ui.chipSkin.textContent = paused ? "皮肤：已关闭" : "皮肤：已开启";
       ui.chipSkin.className = `chip ${paused ? "off" : "on"}`;
@@ -484,11 +486,11 @@
 
     // The controls are governed by `pending` alone, so this runs whether or not
     // a snapshot has arrived yet — nothing is clickable before the first one.
-    ui.btnApply.disabled = busy || !state;
+    ui.btnApply.disabled = busy || !state || Boolean(problem);
     ui.btnApply.textContent = paused ? "应用皮肤" : "重新应用";
-    ui.btnOriginal.disabled = busy || paused || !state;
+    ui.btnOriginal.disabled = busy || paused || !state || Boolean(problem);
     ui.btnRefresh.disabled = busy || !state;
-    ui.btnMarket.disabled = busy;
+    ui.btnMarket.disabled = busy || Boolean(problem);
 
     ui.themes.replaceChildren(
       ...themes.map((t) => card(t, {
@@ -497,7 +499,7 @@
           editable: true,
         })),
     );
-    ui.themesEmpty.hidden = themes.length > 0;
+    ui.themesEmpty.hidden = themes.length > 0 || Boolean(problem);
 
     renderMarket();
   }

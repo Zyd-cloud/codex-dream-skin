@@ -15,7 +15,8 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { desktopModulePath } from "./psenv.mjs";
-import { clearLockFile, resolveLockState } from "./proclive.mjs";
+import { installation, prepareInstall, registrationFile } from "./installation.mjs";
+import { resolveLockState } from "./proclive.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WORKER = path.join(ROOT, "worker.mjs");
@@ -33,11 +34,7 @@ const LOCK_STALE_MS = 60_000;
 // Remember the last holder we complained about, so the log gets one line
 // instead of one per click.
 let lastForeignWorker = 0;
-const PLUGINS_JSON = process.env.CODEX_DREAM_SKIN_PLUGINS_JSON || path.join(
-  process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
-  "magpie",
-  "plugins.json",
-);
+const PLUGINS_JSON = registrationFile(ROOT);
 
 function log(message) {
   try {
@@ -54,6 +51,7 @@ function workerIsRunning() {
     staleAfterMs: LOCK_STALE_MS,
   });
   switch (status.state) {
+    case "unknown":
     case "alive":
       return true;
     case "foreign":
@@ -66,11 +64,6 @@ function workerIsRunning() {
         log(`worker ${status.pid} serves ${status.root}, not this copy`);
       }
       return false;
-    case "dead":
-      // The worker is gone but its lock file is not. Clear it, so the next
-      // start does not have to fight a lock nobody holds.
-      clearLockFile(PID_FILE);
-      return false;
     default:
       return false;
   }
@@ -82,7 +75,7 @@ function startWorker() {
     return;
   }
   try {
-    const child = spawn(process.execPath, [WORKER], {
+    const child = spawn(process.execPath, [WORKER, "--state-root", STATE_ROOT], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -117,40 +110,13 @@ function isPreviewHost() {
     || /magpie-preview-/i.test(process.cwd() || "");
 }
 
-/**
- * Is this folder the copy magpie actually has installed?
- *
- * After `plugin add <other path>` the old folder stays on disk, and any host
- * still holding it would spawn a worker for a plugin that is no longer the
- * active one — that worker then won the lock and kept serving the stale copy.
- * One read of plugins.json settles it.
- */
-function isActiveInstall() {
-  try {
-    const doc = JSON.parse(fs.readFileSync(PLUGINS_JSON, "utf8"));
-    const list = Array.isArray(doc.plugins) ? doc.plugins : [];
-    const self = path.resolve(ROOT).toLowerCase();
-    const selfName = path.basename(ROOT).toLowerCase();
-    return list.some((p) => {
-      if (!p || typeof p.spec !== "string") return false;
-      // A github: spec is installed under node_modules by package name, so its
-      // resolved path would never equal ROOT. Match the package folder instead.
-      if (/^github:/i.test(p.spec)) return path.basename(p.spec).toLowerCase().replace(/#.*$/, "") === selfName;
-      try { return path.resolve(p.spec).toLowerCase() === self; } catch { return false; }
-    });
-  } catch {
-    // Unreadable config: better to start a worker than to leave the page dead.
-    return true;
-  }
-}
-
 export default async function CodexDreamSkinPlugin() {
   if (isPreviewHost()) {
     log("preview host: not starting a worker");
     return {};
   }
-  if (!isActiveInstall()) {
-    log(`stale copy at ${ROOT}: not the installed plugin, not starting a worker`);
+  if (!prepareInstall(installation(PLUGINS_JSON, ROOT), STATE_ROOT)) {
+    log(`no confirmed active registration at ${ROOT}; startup deferred`);
     return {};
   }
   if (!workerIsRunning()) startWorker();

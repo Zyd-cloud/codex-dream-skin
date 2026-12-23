@@ -25,6 +25,7 @@ function parseArgs(argv) {
     browserId: null,
     themeDir: path.join(root, "assets"),
     pauseFile: null,
+    stateRoot: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -36,6 +37,7 @@ function parseArgs(argv) {
     else if (arg === "--timeout-ms") options.timeoutMs = Number(argv[++i]);
     else if (arg === "--browser-id") options.browserId = argv[++i];
     else if (arg === "--theme-dir") options.themeDir = path.resolve(argv[++i]);
+    else if (arg === "--state-root") options.stateRoot = path.resolve(argv[++i]);
     else if (arg === "--pause-file") options.pauseFile = path.resolve(argv[++i]);
     else if (arg === "--screenshot") options.screenshot = path.resolve(argv[++i]);
     else if (arg === "--reload") options.reload = true;
@@ -154,6 +156,11 @@ class CdpSession {
     const listeners = this.listeners.get(method) ?? [];
     listeners.push(listener);
     this.listeners.set(method, listeners);
+    return () => {
+      const index = listeners.indexOf(listener);
+      if (index !== -1) listeners.splice(index, 1);
+      if (!listeners.length) this.listeners.delete(method);
+    };
   }
 
   send(method, params = {}) {
@@ -190,6 +197,7 @@ class CdpSession {
   }
 
   close() {
+    this.listeners.clear();
     for (const waiter of this.pending.values()) {
       clearTimeout(waiter.timeout);
       waiter.reject(new Error("CDP session closed"));
@@ -601,7 +609,9 @@ async function waitForCodexProbe(session, timeoutMs = 1800) {
 }
 
 async function connectTarget(target, port) {
-  return new CdpSession(target, port).open();
+  const session = new CdpSession(target, port);
+  try { return await session.open(); }
+  catch (error) { session.close(); throw error; }
 }
 
 async function connectCodexTargets(port, timeoutMs, expectedBrowserId) {
@@ -882,7 +892,7 @@ async function runOneShot(options) {
 }
 
 async function runWatch(options) {
-  let identityAnchor = await connectBrowserIdentityAnchor(options.port, options.browserId);
+  let identityAnchor;
   // The anchor only learns it is dead from the WebSocket close event, and a
   // force-killed Codex can leave that socket half-open with no close at all.
   // So the identity is also verified directly against /json/version each pass.
@@ -890,7 +900,12 @@ async function runWatch(options) {
   const sessions = new Map();
   const earlyScripts = new Map();
   const fallbackTargets = new Map();
-  const fallbackListeners = new Set();
+  const fallbackListeners = new Map();
+  const clearFallback = (id) => {
+    fallbackListeners.get(id)?.();
+    fallbackListeners.delete(id);
+    fallbackTargets.delete(id);
+  };
   const targetFailures = new Map();
   let stopping = false;
   let listFailures = 0;
@@ -899,7 +914,28 @@ async function runWatch(options) {
   let lastStrongThemeAuditAt = 0;
   let loadedPayload = null;
   let paused = false;
-  const stop = () => { stopping = true; };
+  let request = null;
+  let wake;
+  const stop = () => { stopping = true; wake?.(); };
+  const delay = (ms) => new Promise((resolve) => {
+    if (stopping) return resolve();
+    const timer = setTimeout(() => wake(), ms);
+    wake = () => { clearTimeout(timer); wake = null; resolve(); };
+  });
+  const checkRemoval = async () => {
+    if (!options.stateRoot || stopping) return;
+    try {
+      const read = async name => JSON.parse(await fs.readFile(path.join(options.stateRoot, name), "utf8"));
+      const marker = await read("uninstalled.json");
+      const command = await read("deactivate-request.json");
+      const matches = (value) => typeof value === "string" && path.resolve(value).toLowerCase() === options.stateRoot.toLowerCase();
+      if (!stopping && /^[a-f0-9]{32}$/.test(command.id) && command.id === marker.id &&
+          matches(command.stateRoot) && matches(marker.stateRoot)) {
+        request = command;
+        stop();
+      }
+    } catch { /* absent or incomplete request */ }
+  };
   const rejectTarget = (target, baseDelayMs, error = null) => {
     const previous = targetFailures.get(target.id) ?? { failures: 0, lastLogAt: 0 };
     const failures = previous.failures + 1;
@@ -913,11 +949,13 @@ async function runWatch(options) {
   };
   const attachLoadFallback = (id, target, session) => {
     if (fallbackListeners.has(id)) return;
-    fallbackListeners.add(id);
+    let pending;
     let lastReinjectErrorLogAt = 0;
-    session.on("Page.loadEventFired", () => {
-      if (!fallbackTargets.get(id)) return;
-      setTimeout(() => {
+    const unsubscribe = session.on("Page.loadEventFired", () => {
+      if (stopping || !fallbackTargets.get(id)) return;
+      clearTimeout(pending);
+      pending = setTimeout(() => {
+        if (stopping || !fallbackTargets.get(id) || session.closed) return;
         const operation = paused ? removeFromSession(session) : applyToSession(session, loadedPayload.payload);
         operation.catch((error) => {
           if (Date.now() - lastReinjectErrorLogAt >= 30000) {
@@ -927,11 +965,16 @@ async function runWatch(options) {
         });
       }, 250);
     });
+    fallbackListeners.set(id, () => { clearTimeout(pending); unsubscribe(); });
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 
+  const removalTimer = options.stateRoot && setInterval(checkRemoval, 400);
   try {
+    await checkRemoval();
+    if (stopping) return;
+    identityAnchor = await connectBrowserIdentityAnchor(options.port, options.browserId);
     loadedPayload = await loadPayload(options.themeDir);
     lastStrongThemeAuditAt = Date.now();
     paused = await fileExists(options.pauseFile);
@@ -953,6 +996,7 @@ async function runWatch(options) {
           identityAnchor.close();
         }
       }
+      if (stopping) break;
       if (identityAnchor.closed) {
         // Codex was restarted, so our loopback port now belongs to a new browser
         // identity — or is briefly gone while Codex is down. Wait for the
@@ -970,13 +1014,14 @@ async function runWatch(options) {
         for (let attempt = 0; attempt < 600 && !stopping; attempt += 1) {
           try {
             const version = await fetchCdpJson(options.port, "/json/version");
-            reanchored = new BrowserIdentityAnchor(validatedDebuggerUrl(version, options.port)).open();
+            reanchored = await new BrowserIdentityAnchor(validatedDebuggerUrl(version, options.port)).open();
             reanchoredVersion = version;
             break;
           } catch {
-            await new Promise((resolve) => setTimeout(resolve, 500));
+            await delay(500);
           }
         }
+        if (stopping) { reanchored?.close(); break; }
         if (!reanchored) {
           console.error("[dream-skin] CDP endpoint did not return; watcher is stopping");
           process.exitCode = 3;
@@ -987,7 +1032,7 @@ async function runWatch(options) {
         // Give the fresh Codex time to build its main window. Connecting and
         // injecting the instant the port answers is what made a close and an
         // immediate restart look like a crash.
-        await new Promise((resolve) => setTimeout(resolve, 4000));
+        await delay(4000);
         console.error(`[dream-skin] ${new Date().toISOString()} Codex restarted with a new browser identity; re-anchored`);
         continue;
       }
@@ -1002,7 +1047,7 @@ async function runWatch(options) {
           console.error(`[dream-skin] ${new Date().toISOString()} ${error.message}; retrying in ${retryMs}ms`);
           lastListErrorLogAt = Date.now();
         }
-        await new Promise((resolve) => setTimeout(resolve, retryMs));
+        await delay(retryMs);
         continue;
       }
 
@@ -1042,14 +1087,14 @@ async function runWatch(options) {
 
       if (pauseChanged || payloadChanged) {
         for (const [id, session] of sessions) {
+          if (stopping) break;
           try {
             const previousEarlyScript = earlyScripts.get(id);
             if (paused) {
               await removeFromSession(session);
               await removeEarlyPayload(session, previousEarlyScript);
               earlyScripts.delete(id);
-              fallbackTargets.delete(id);
-              fallbackListeners.delete(id);
+              clearFallback(id);
             } else {
               let nextEarlyScript = null;
               try {
@@ -1074,8 +1119,7 @@ async function runWatch(options) {
             console.error(`[dream-skin] live theme update failed for ${id}: ${error.message}`);
             await removeEarlyPayload(session, earlyScripts.get(id));
             earlyScripts.delete(id);
-            fallbackTargets.delete(id);
-            fallbackListeners.delete(id);
+            clearFallback(id);
             session.close();
             sessions.delete(id);
           }
@@ -1091,8 +1135,7 @@ async function runWatch(options) {
         if (!activeIds.has(id) || session.closed) {
           await removeEarlyPayload(session, earlyScripts.get(id));
           earlyScripts.delete(id);
-          fallbackTargets.delete(id);
-          fallbackListeners.delete(id);
+          clearFallback(id);
           session.close();
           sessions.delete(id);
           targetFailures.delete(id);
@@ -1100,7 +1143,7 @@ async function runWatch(options) {
       }
 
       for (const target of targets) {
-        if (identityAnchor.closed) break;
+        if (stopping || identityAnchor.closed) break;
         if (sessions.has(target.id)) continue;
         if ((targetFailures.get(target.id)?.until ?? 0) > Date.now()) continue;
         let session;
@@ -1112,7 +1155,7 @@ async function runWatch(options) {
           // payload on a document that is still loading can take the renderer
           // down, which is what made a fast Codex restart look like a crash.
           const probe = await waitForCodexProbe(session);
-          if (!probe?.codex) {
+          if (stopping || !probe?.codex) {
             session.close();
             rejectTarget(target, 5000);
             continue;
@@ -1151,24 +1194,45 @@ async function runWatch(options) {
           console.log(`[dream-skin] injected target ${target.id}`);
         } catch (error) {
           await removeEarlyPayload(session, earlyScriptId);
-          fallbackTargets.delete(target.id);
-          fallbackListeners.delete(target.id);
+          clearFallback(target.id);
           session?.close();
           if (identityAnchor.closed || error instanceof CdpIdentityMismatchError) break;
           rejectTarget(target, 2500, error);
         }
       }
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await delay(1200);
     }
   } finally {
-    identityAnchor.close();
-    for (const [id, session] of sessions) {
-      await removeEarlyPayload(session, earlyScripts.get(id));
-      session.close();
-    }
+    clearInterval(removalTimer);
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+    for (const id of fallbackListeners.keys()) clearFallback(id);
+    const cleaned = await Promise.allSettled(Array.from(sessions, async ([id, session]) => {
+      if (session.closed) return;
+      try {
+        if (request) {
+          const identifier = earlyScripts.get(id);
+          if (identifier) await session.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+          await removeFromSession(session);
+          if (!await verifyRemovedSession(session)) throw new Error("Theme cleanup not confirmed");
+        } else await removeEarlyPayload(session, earlyScripts.get(id));
+      } finally { session.close(); }
+    }));
+    identityAnchor?.close();
+    sessions.clear();
     earlyScripts.clear();
     fallbackTargets.clear();
-    fallbackListeners.clear();
+    targetFailures.clear();
+    if (request) {
+      const ok = cleaned.every(result => result.status === "fulfilled");
+      const file = path.join(options.stateRoot, "deactivate-ack.json");
+      const temp = file + "." + process.pid + ".tmp";
+      try {
+        await fs.writeFile(temp, JSON.stringify({ id: request.id, stateRoot: options.stateRoot, pid: process.pid, ok }));
+        await fs.rename(temp, file);
+      } finally { await fs.rm(temp, { force: true }); }
+      if (!ok) process.exitCode = 1;
+    }
   }
 }
 

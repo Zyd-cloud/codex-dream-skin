@@ -11,6 +11,7 @@
 // still works. It also checks that a package cannot write outside the folder
 // it was unpacked into.
 
+import { crc32, deflateRawSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -126,12 +127,12 @@ function makeEscapeZip(target) {
   return zip;
 }
 
-function install(zip, themeId, modulePath) {
+function install(zip, themeId, modulePath, source = "-SourceZip") {
   const out = spawnSync("powershell.exe", [
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", CONTROL,
     "-Action", "install",
     "-ThemeId", themeId,
-    "-SourceZip", zip,
+    source, zip,
     "-StateRoot", STATE,
   ], {
     encoding: "utf8",
@@ -173,6 +174,84 @@ check("a package that climbs out of the target folder is refused",
 check("nothing was written outside the target folder",
   !fs.existsSync(escapeTarget));
 
+// 4. Theme ids arrive from page requests and from market metadata. They are
+//    never allowed to address a folder outside the saved-theme library.
+const outsideThemes = path.join(STATE, "outside-themes");
+const badId = install(zip2, "..\\outside-themes", null);
+check("an install id that climbs out of the theme library is refused",
+  badId.parsed?.ok !== true, badId.parsed?.error || "the install was accepted");
+check("the refused id did not create a folder outside themes",
+  !fs.existsSync(outsideThemes));
+
+// Add central-directory entries to a valid theme so an accepted package would
+// otherwise install. Reuse the compressed bytes for the aggregate limit case.
+function withExtraEntries(entries) {
+  const original = fs.readFileSync(zip);
+  const end = Buffer.from(original.subarray(-22));
+  const offset = end.readUInt32LE(16);
+  const files = [original.subarray(0, offset)];
+  const directory = [original.subarray(offset, -22)];
+  let pos = offset;
+  const cache = new Map();
+  for (const [name, length = 0, attrs = 0] of entries) {
+    const key = Buffer.from(name);
+    if (!cache.has(length)) {
+      const data = Buffer.alloc(length);
+      cache.set(length, { bytes: deflateRawSync(data), checksum: crc32(data) });
+    }
+    const {bytes, checksum} = cache.get(length);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(bytes.length, 18);
+    local.writeUInt32LE(length, 22);
+    local.writeUInt16LE(key.length, 26);
+    const record = Buffer.alloc(46);
+    record.writeUInt32LE(0x02014b50);
+    record.writeUInt16LE(0x0314, 4);
+    local.copy(record, 6, 4);
+    record.writeUInt32LE(attrs, 38);
+    record.writeUInt32LE(pos, 42);
+    directory.push(record, key);
+    files.push(local, key, bytes);
+    pos += local.length + key.length + bytes.length;
+  }
+  const index = Buffer.concat(directory);
+  const count = end.readUInt16LE(8) + entries.length;
+  end.writeUInt16LE(count, 8);
+  end.writeUInt16LE(count, 10);
+  end.writeUInt32LE(index.length, 12);
+  end.writeUInt32LE(pos, 16);
+  const target = path.join(WORK, 'large.zip');
+  fs.writeFileSync(target, Buffer.concat([...files, index, end]));
+  return target;
+}
+const MiB = 1024 * 1024;
+for (const [name, entries, pattern] of [
+  ['count', Array.from({length:2048}, (_,n) => ['extra'+n]), /Too many/],
+  ['single', [['large', 64*MiB+1]], /size limit/],
+  ['aggregate', [['one',64*MiB],['two',64*MiB]], /size limit/],
+  ['collision', [['THEME.JSON']], /Duplicate/],
+  ['link', [['link',0,0xa1ff0000]], /links/],
+  ['reparse', [['link',0,1024]], /links/],
+]) {
+  const result = install(withExtraEntries(entries), name);
+  check('refused ' + name, result.parsed?.ok === false && pattern.test(result.parsed.error), result.stdout);
+}
+const folder = path.join(WORK, 'src', 'zip-test');
+const dirResult = install(folder, 'local-import', null, '-SourceDir');
+check('directory imports are usable by their new library id', dirResult.parsed?.ok &&
+  JSON.parse(fs.readFileSync(path.join(STATE, 'themes/local-import/theme.json'), 'utf8')).id === 'local-import', dirResult.stdout);
+const junction = path.join(folder, 'redirect');
+fs.symlinkSync(path.join(STATE, 'themes'), junction, 'junction');
+try {
+  const refused = install(folder, 'linked', null, '-SourceDir');
+  check('directory imports reject junctions', refused.parsed?.ok === false && /links/.test(refused.parsed.error), refused.stdout);
+} finally { fs.unlinkSync(junction); }
+check('no staging folders or partial installs remain', !fs.readdirSync(STATE).some(name => name.startsWith('.import-')) &&
+  fs.readdirSync(path.join(STATE, 'themes')).length === 3);
 fs.rmSync(WORK, { recursive: true, force: true });
 console.log(failures === 0 ? "  all checks passed" : `  ${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);

@@ -16,6 +16,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Action,
   [string]$ThemeId,
+  [string]$AddedAt,
   [string]$SourceZip,
   [string]$SourceDir,
   [string]$PreviewDir,
@@ -79,8 +80,7 @@ try {
   $activeTheme = Join-Path $paths.Active 'theme.json'
 
   function Get-InjectorProcesses {
-    @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-      Where-Object { $_.CommandLine -like '*injector.mjs*' })
+    Get-DreamSkinHelpers $StateRoot
   }
 
   function Get-CurrentBrowserId {
@@ -135,6 +135,7 @@ try {
         }
       } catch {}
       if ($PreviewDir -and $entry.id) {
+        try { Assert-DreamSkinPart $entry.id } catch { continue }
         $candidate = Join-Path $PreviewDir ("{0}.jpg" -f $entry.id)
         if (Test-Path -LiteralPath $candidate) { $entry.preview = "$($entry.id).jpg" }
       }
@@ -270,6 +271,7 @@ try {
         $src = Join-Path $theme.Path "$($raw.image)"
         if (-not (Test-Path -LiteralPath $src)) { $result.errors += "$($theme.Id): image file missing"; continue }
 
+        Assert-DreamSkinPart $theme.Id
         $out = Join-Path $Directory ("{0}.jpg" -f $theme.Id)
         if ((Test-Path -LiteralPath $out) -and
             ((Get-Item -LiteralPath $out).LastWriteTime -ge (Get-Item -LiteralPath $src).LastWriteTime)) {
@@ -299,11 +301,11 @@ try {
   # read-only actions stay unlocked: the page polls status every couple of
   # seconds and must not be refused because some other action is running.
   # ensure-injector uses its own mutex, so this does not fight the supervisor.
-  $mutating = @('switch', 'pause', 'resume', 'install', 'delete', 'update', 'prune', 'refresh-previews')
+  $mutating = @('switch', 'pause', 'resume', 'deactivate', 'install', 'delete', 'update', 'prune', 'refresh-previews')
 
   $operationLock = $null
   if ($mutating -contains $Action) {
-    $operationLock = Enter-DreamSkinOperationLock
+    $operationLock = Enter-DreamSkinOperationLock -StateRoot $StateRoot
   }
 
   # Building the status costs about 1.6 s on top of whatever action ran -- the CIM
@@ -333,20 +335,34 @@ try {
     }
   }
 
-  # Resolve a saved theme by id, refusing anything that could point outside the
-# library. The id comes from the page, so it is treated as untrusted input.
-  function Resolve-SavedThemeDirectory {
+  # Validate a theme id before it is joined to the library path. The install
+  # action used to trust it completely: a malformed market response could send
+  # "..\..\something", write outside the library, and the failure cleanup would
+  # recursively delete that path. Keep the check in one place for every action.
+  function Assert-DreamSkinThemeId {
     param([Parameter(Mandatory = $true)][string]$Id)
     if ([string]::IsNullOrWhiteSpace($Id)) { Fail 'themeId is required' }
-    if ($Id -match '[\\/]' -or $Id -eq '.' -or $Id -eq '..') { Fail "invalid theme id: $Id" }
-    # Containment first, on the resolved strings only: Test-DreamSkinThemePathWithin
-    # also demands that every component exists, which would report a plain
-    # "not found" as "invalid id".
+    if ($Id.Length -gt 100) { Fail 'theme id is too long' }
+    if ($Id -eq '.' -or $Id -eq '..' -or $Id.EndsWith('.') -or $Id.EndsWith(' ')) {
+      Fail "invalid theme id: $Id"
+    }
+    if ($Id -match '[\\/:*?"<>\|]' -or $Id -match '[\x00-\x1f]') {
+      Fail "invalid theme id: $Id"
+    }
+    Assert-DreamSkinPart $Id
     $rootFull = [System.IO.Path]::GetFullPath($paths.Saved).TrimEnd('\')
     $full = [System.IO.Path]::GetFullPath((Join-Path $paths.Saved $Id))
     $inside = $full.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase) -or
       $full.StartsWith($rootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)
     if (-not $inside) { Fail "invalid theme id: $Id" }
+    return $full
+  }
+
+  # Resolve a saved theme by id, refusing anything that could point outside the
+  # library. The id comes from the page, so it is treated as untrusted input.
+  function Resolve-SavedThemeDirectory {
+    param([Parameter(Mandatory = $true)][string]$Id)
+    $full = Assert-DreamSkinThemeId -Id $Id
     if (-not (Test-Path -LiteralPath $full -PathType Container)) { Fail "theme not found: $Id" }
     # A junction inside the library would let a delete escape it.
     Assert-DreamSkinNoReparseComponents -Path $full
@@ -362,8 +378,7 @@ try {
       Write-Result @{ ok = $true; themes = @(Get-ThemeList) }
     }
     'switch' {
-      if (-not $ThemeId) { Fail 'themeId is required' }
-      $dir = Join-Path $paths.Saved $ThemeId
+      $dir = Assert-DreamSkinThemeId -Id $ThemeId
       if (-not (Test-Path -LiteralPath $dir -PathType Container)) { Fail "theme not found: $ThemeId" }
       $result = Use-DreamSkinSavedTheme -ThemeDirectory $dir -StateRoot $StateRoot
       Set-DreamSkinPaused -Paused $false -StateRoot $StateRoot | Out-Null
@@ -372,6 +387,10 @@ try {
     'pause' {
       Set-DreamSkinPaused -Paused $true -StateRoot $StateRoot | Out-Null
       Write-Result @{ ok = $true; paused = $true; active = (Get-ActiveThemeId) }
+    }
+    'deactivate' {
+      Invoke-DreamSkinDeactivation -StateRoot $StateRoot -AddedAt $AddedAt
+      Write-Result @{ ok = $true; paused = $true; deactivated = $true }
     }
     'resume' {
       Set-DreamSkinPaused -Paused $false -StateRoot $StateRoot | Out-Null
@@ -481,46 +500,14 @@ try {
       }
     }
     'install' {
-      if (-not $ThemeId) { Fail 'themeId is required' }
-      $target = Join-Path $paths.Saved $ThemeId
+      $target = Assert-DreamSkinThemeId -Id $ThemeId
       if (Test-Path -LiteralPath $target) { Fail "theme already exists: $ThemeId" }
       if (-not ($SourceDir -and (Test-Path -LiteralPath $SourceDir -PathType Container)) -and
           -not ($SourceZip -and (Test-Path -LiteralPath $SourceZip -PathType Leaf))) {
         Fail 'sourceZip or sourceDir is required'
       }
 
-      # A half-copied or invalid package must not leave its folder behind: the
-      # theme would sit in the library as permanently broken, and re-installing
-      # it would be refused with "theme already exists" until someone deleted the
-      # directory by hand.
-      try {
-        if ($SourceDir -and (Test-Path -LiteralPath $SourceDir -PathType Container)) {
-          New-Item -ItemType Directory -Force -Path $target | Out-Null
-          Copy-Item -Path (Join-Path $SourceDir '*') -Destination $target -Recurse -Force
-        } else {
-          $tmp = Join-Path $env:TEMP ("dreamskin-import-" + [guid]::NewGuid().ToString('N'))
-          try {
-            # Not Expand-Archive: the module it resolves to depends on the
-            # module path this process inherited, and the PowerShell 7 build
-            # of that module cannot unpack on .NET Framework at all.
-            Expand-DreamSkinArchive -Path $SourceZip -Destination $tmp
-            # tolerate a single top-level folder inside the zip
-            $entries = @(Get-ChildItem $tmp -Force)
-            $root = $tmp
-            if ($entries.Count -eq 1 -and $entries[0].PSIsContainer) { $root = $entries[0].FullName }
-            New-Item -ItemType Directory -Force -Path $target | Out-Null
-            Copy-Item -Path (Join-Path $root '*') -Destination $target -Recurse -Force
-          } finally {
-            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-          }
-        }
-        $null = Read-DreamSkinTheme -ThemeDirectory $target -SkipImageMetadata
-      } catch {
-        if (Test-Path -LiteralPath $target) {
-          Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        throw
-      }
+      Install-DreamSkinTheme -Paths $paths -Target $target -SourceDir $SourceDir -SourceZip $SourceZip
 
       if ($PreviewDir) { $null = Update-Previews -Directory $PreviewDir }
       Write-Result @{ ok = $true; installed = $ThemeId }

@@ -24,6 +24,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'common-windows.ps1')
+if (Test-DreamSkinRemoved $StateRoot) { exit 0 }
 $root = $StateRoot
 $stateFile = Join-Path $root 'state.json'
 $injector = Join-Path $root 'engine\scripts\injector.mjs'
@@ -47,23 +49,14 @@ function Write-Log {
 
 function Get-State {
   if (-not (Test-Path -LiteralPath $stateFile -PathType Leaf)) { return $null }
-  try { return Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } catch { return $null }
+  try { return Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
 }
 
 function Get-InjectorProcess {
-  $procs = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like '*injector.mjs*' }
-  return $procs
+  Get-DreamSkinHelpers $root
 }
 
 function Test-InjectorRunning {
-  # state.json first (cheap), then the process list as a fallback for a stale
-  # or missing state file.
-  $state = Get-State
-  if ($state -and $state.injectorPid) {
-    $proc = Get-Process -Id $state.injectorPid -ErrorAction SilentlyContinue
-    if ($proc -and $proc.ProcessName -eq 'node') { return $true }
-  }
   return [bool](Get-InjectorProcess)
 }
 
@@ -95,14 +88,18 @@ function Test-InjectorIdentityCurrent {
   foreach ($proc in $procs) {
     $match = [regex]::Match($proc.CommandLine, '--browser-id\s+([0-9a-fA-F-]{36})')
     if (-not $match.Success) { continue }
-    if ($match.Groups[1].Value -ieq $expected) { return $true }
+    if ($match.Groups[1].Value -ieq $expected) {
+      # Also covers an already-running helper after an interrupted first run.
+      Sync-CodexIdentity -InjectorProcess $proc -BrowserId $expected
+      return $true
+    }
   }
   return $false
 }
 
 function Stop-Injector {
   foreach ($proc in (Get-InjectorProcess)) {
-    try { Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    Stop-DreamSkinHelper $proc $root
   }
   Start-Sleep -Milliseconds 500
 }
@@ -124,7 +121,7 @@ function Get-CodexProcesses {
 }
 
 function Get-OldestCodexProcessAge {
-  param([Parameter(Mandatory = $true)] [object[]] $Processes)
+  param([AllowEmptyCollection()] [object[]] $Processes)
   $oldest = $null
   foreach ($p in $Processes) {
     try {
@@ -195,62 +192,53 @@ function Get-CodexExe {
   return $null
 }
 
-# Codex updates itself without telling us. Nothing else rewrites the codex*
-# fields in state.json, so after every upgrade they kept pointing at a version
-# that no longer existed -- browserId too. Any future logic that trusts the
-# cached identity would break the same way the launcher did. Keep it current on
-# every supervise tick; browserId is intentionally NOT touched here because it
-# belongs to the live CDP endpoint and is already verified elsewhere.
+# Never publish a partial first-run record. Existing records can refresh their
+# package information while waiting for a new injector after a Codex update.
 function Sync-CodexIdentity {
-  $package = Get-CodexPackage
-  if (-not $package) { return }
-  $state = Get-State
-  if (-not $state) { return }
-  if ("$($state.codexVersion)" -eq $package.Version -and
-      "$($state.codexExe)" -ieq $package.Executable) { return }
-
+  param($InjectorProcess, [string]$BrowserId)
   try {
-    $previousVersion = "$($state.codexVersion)"
-    $state.codexExe = $package.Executable
-    $state.codexPackageRoot = $package.PackageRoot
-    $state.codexPackageFullName = $package.PackageFullName
-    $state.codexPackageFamilyName = $package.PackageFamilyName
-    $state.codexVersion = $package.Version
-    $text = $state | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($stateFile, $text, (New-Object System.Text.UTF8Encoding($false)))
-    Write-Log ("state.json: refreshed Codex identity to {0} (was {1})" -f $package.Version, $previousVersion)
-  } catch {
-    Write-Log "could not refresh Codex identity in state.json: $($_.Exception.Message)"
-  }
-}
+    # The strict reader distinguishes a missing file from an unreadable one.
+    $state = Read-DreamSkinState -Path $stateFile
+    if ($null -eq $state) {
+      if (-not $InjectorProcess) { return }
+      $state = [pscustomobject]@{}
+    } elseif ($state -isnot [pscustomobject]) { return }
+    $package = Get-CodexPackage
+    if (-not $package.Executable -or -not $package.PackageRoot -or -not $package.PackageFullName -or
+        -not $package.PackageFamilyName -or -not $package.Version) { return }
+    $fields = @{
+      codexExe = $package.Executable
+      codexPackageRoot = $package.PackageRoot
+      codexPackageFullName = $package.PackageFullName
+      codexPackageFamilyName = $package.PackageFamilyName
+      codexVersion = $package.Version
+    }
+    if ($InjectorProcess) {
+      if (-not (Test-DreamSkinHelper $InjectorProcess $root injector) -or
+          -not (Test-DreamSkinBrowserId $BrowserId) -or
+          $InjectorProcess.CommandLine -notmatch ("--port\s+$port\s+--browser-id\s+" + [regex]::Escape($BrowserId) + '\s')) { return }
+      Assert-DreamSkinPort $port
+      $processId = [int]$InjectorProcess.ProcessId
+      $startedAt = Get-DreamSkinProcessStartedAt $processId
+      $runtime = Get-DreamSkinProcessExecutablePath $InjectorProcess
+      if (-not $startedAt -or -not $runtime) { return }
+      $fields += @{
+        schemaVersion = 3; platform = 'windows'; port = $port
+        injectorPid = $processId; injectorStartedAt = $startedAt
+        injectorPath = $injector; nodePath = $runtime; browserId = $BrowserId
+      }
+    }
 
-function Resolve-Node {
-  $state = Get-State
-  if ($state -and $state.nodePath -and (Test-Path -LiteralPath $state.nodePath -PathType Leaf)) {
-    return $state.nodePath
-  }
-  foreach ($candidate in @(
-    (Join-Path $env:ProgramFiles 'nodejs\node.exe'),
-    (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe')
-  )) {
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-  }
-  try { & node --version *> $null; if ($LASTEXITCODE -eq 0) { return 'node' } } catch {}
-  return $null
-}
-
-function Update-StatePid {
-  param([int]$ProcessId)
-  # Schema 3 requires injectorPid and injectorStartedAt, so patch them in place
-  # rather than rewriting the file. Written without a BOM: the engine's reader
-  # is strict about it.
-  try {
-    $state = Get-State
-    if (-not $state) { return }
-    $state.injectorPid = $ProcessId
-    $state.injectorStartedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')
-    $text = $state | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($stateFile, $text, (New-Object System.Text.UTF8Encoding($false)))
+    $changed = $false
+    foreach ($key in $fields.Keys) {
+      if ($state.$key -ceq $fields[$key]) { continue }
+      $state | Add-Member -MemberType NoteProperty -Name $key -Value $fields[$key] -Force
+      $changed = $true
+    }
+    if ($changed) {
+      Write-DreamSkinState -Path $stateFile -State $state
+      Write-Log ("state.json: refreshed Codex identity for {0}" -f $package.Version)
+    }
   } catch {
     Write-Log "could not update state.json: $($_.Exception.Message)"
   }
@@ -275,17 +263,13 @@ function Set-RelaunchCooldown {
 
 # Two ticks (the plugin's keepalive and a manual run) can overlap, and both
 # would then start an injector. A named mutex makes the whole body exclusive.
-$mutexName = 'Local\CodexDreamSkinEnsureInjector'
-$mutex = New-Object System.Threading.Mutex($false, $mutexName)
-if (-not $mutex.WaitOne(0)) { exit 0 }
+$mutex = Enter-DreamSkinOperationLock -StateRoot $root -Purpose Ensure -Optional
+if (-not $mutex) { exit 0 }
 try {
 
-# Keep the cached Codex identity current before any early exit: Codex updates
-# itself in the background, and everything that trusts state.json must see the
-# version that is actually installed, not the one from first setup.
-Sync-CodexIdentity
-
 if ((Test-InjectorRunning) -and (Test-InjectorIdentityCurrent)) { exit 0 }
+# Still refresh existing package metadata when no matching injector is up.
+Sync-CodexIdentity
 
 if (-not (Test-Path -LiteralPath $injector -PathType Leaf)) {
   Write-Log "injector not installed at $injector"
@@ -307,8 +291,10 @@ $relaunchAfterSeconds = 25
 $startupGraceSeconds = 6
 
 if (-not (Test-PortUp)) {
+  if (Test-Path -LiteralPath $pauseFile) { exit 0 }
+  $absentFor = 0
   $now = Get-Date
-  $codexProcesses = Get-CodexProcesses
+  $codexProcesses = @(Get-CodexProcesses)
   $codexAge = Get-OldestCodexProcessAge -Processes $codexProcesses
   # A Codex update often restarts with no CDP flag. If the process has already
   # settled, there is no reason to wait 25 seconds: rebuild it immediately.
@@ -318,6 +304,7 @@ if (-not (Test-PortUp)) {
     Write-Log "Codex is running without CDP and has settled (${codexAge:n0}s); restarting it now"
     try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
   } else {
+  if ($codexProcesses.Count) { exit 0 }
   $absentSince = $null
   if (Test-Path -LiteralPath $absentSinceFile -PathType Leaf) {
     try { $absentSince = [datetime]::Parse((Get-Content -LiteralPath $absentSinceFile -Raw).Trim()) } catch { $absentSince = $null }
@@ -357,6 +344,7 @@ if (-not (Test-PortUp)) {
     # Go through the launcher rather than Start-Process: it activates the app
     # through its package identity, which is what keeps the taskbar showing the
     # app's own logo instead of the icon embedded in ChatGPT.exe.
+    if (Test-DreamSkinRemoved $root) { exit 0 }
     $launcher = Join-Path $root 'launch-codex.ps1'
     if (Test-Path -LiteralPath $launcher -PathType Leaf) {
       & $launcher -Port $port
@@ -387,13 +375,6 @@ if (-not (Test-PortUp)) {
   }
 }
 
-# An injector left over from a previous Codex is worse than none: it holds the
-# old browser id and never injects. Replace it rather than leave it wedged.
-if ((Test-InjectorRunning) -and -not (Test-InjectorIdentityCurrent)) {
-  Write-Log "injector is watching a stale browser identity; replacing it"
-  Stop-Injector
-}
-
 # Step 2: start the injector against that browser id.
 $browserId = Get-BrowserIdWithRetry
 if (-not $browserId) {
@@ -401,9 +382,17 @@ if (-not $browserId) {
   exit 0
 }
 
-$node = Resolve-Node
-if (-not $node) {
-  Write-Log "node.exe not found; cannot start the injector"
+if (Test-DreamSkinRemoved $root) { exit 0 }
+if (Test-InjectorRunning) {
+  if (Test-InjectorIdentityCurrent) { exit 0 }
+  Write-Log 'replacing the previous browser identity'
+  Stop-Injector
+}
+
+try {
+  $node = (Get-DreamSkinNodeRuntime).Path
+} catch {
+  Write-Log "cannot start the injector: $($_.Exception.Message)"
   exit 0
 }
 
@@ -426,22 +415,18 @@ foreach ($old in @($injectorLog, $injectorErrLog)) {
 }
 
 $args = @($injector, '--watch', '--port', "$port", '--browser-id', $browserId,
-          '--theme-dir', $activeTheme, '--pause-file', $pauseFile)
+          '--theme-dir', $activeTheme, '--pause-file', $pauseFile, '--state-root', $root)
+$argumentLine = ConvertTo-DreamSkinArgumentLine -Arguments $args
+if (Test-DreamSkinRemoved $root) { exit 0 }
 
 try {
   # Redirect stdout/stderr so a wedged or crashing watcher can be diagnosed
   # from the log instead of having its output discarded.
-  if ($node -eq 'node') {
-    Start-Process -FilePath 'node' -ArgumentList $args -WindowStyle Hidden `
-      -RedirectStandardOutput $injectorLog -RedirectStandardError $injectorErrLog
-  } else {
-    Start-Process -FilePath $node -ArgumentList $args -WindowStyle Hidden `
-      -RedirectStandardOutput $injectorLog -RedirectStandardError $injectorErrLog
-  }
+  Start-Process -FilePath $node -ArgumentList $argumentLine -WindowStyle Hidden `
+    -RedirectStandardOutput $injectorLog -RedirectStandardError $injectorErrLog
   Write-Log "started injector (node=$node browserId=$browserId)"
   Start-Sleep -Seconds 3
-  $procs = Get-InjectorProcess
-  if ($procs) { Update-StatePid -ProcessId $procs[0].ProcessId }
+  $null = Test-InjectorIdentityCurrent
 } catch {
   Write-Log "failed to start injector: $($_.Exception.Message)"
 }
