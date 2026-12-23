@@ -14,8 +14,30 @@ function Test-DreamSkinHelper {
   $scripts = Join-Path $StateRoot 'engine\scripts'
   if ($Role -eq 'worker') {
     if ($ProcessInfo.Name -notin @('node.exe','magpie-bun.exe','bun.exe') -or -not $WorkerRoot) { return $false }
-    if (-not (Test-DreamSkinPathEqual $tokens[1] (Join-Path $WorkerRoot 'worker.mjs'))) { return $false }
-    return ($tokens.Count -eq 4 -and $tokens[2] -ceq '--state-root' -and (Test-DreamSkinPathEqual $tokens[3] $StateRoot))
+    # Keep in sync with matchesWorkerCommand in proclive.mjs. The Magpie host
+    # prepends its own opens.js shim to the Bun scripts it launches.
+    $absolute = '^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])'
+    $entry = 1
+    if ($tokens[1] -ceq '--preload') {
+      if ($tokens.Count -ne 6 -or $ProcessInfo.Name -ne 'magpie-bun.exe') { return $false }
+      $exe = $tokens[0]
+      $preload = $tokens[2]
+      if ($exe -notmatch $absolute -or $ProcessInfo.ExecutablePath -notmatch $absolute -or $preload -notmatch $absolute) { return $false }
+      if (-not (Test-DreamSkinPathEqual $exe $ProcessInfo.ExecutablePath)) { return $false }
+      try {
+        if ([IO.Path]::GetFileName($exe) -ne 'magpie-bun.exe' -or
+            [IO.Path]::GetFileName($preload) -notmatch '^opens-[a-f0-9]{12}\.js$') { return $false }
+        $bun = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($exe))
+        if ([IO.Path]::GetFileName($bun) -ne 'bun') { return $false }
+        $hostDir = [IO.Path]::Combine([IO.Path]::GetDirectoryName($bun), 'plugin-host')
+        if (-not (Test-DreamSkinPathEqual ([IO.Path]::GetDirectoryName($preload)) $hostDir)) { return $false }
+      } catch { return $false }
+      $entry = 3
+    }
+    return ($tokens.Count -eq ($entry + 3) -and $tokens[$entry] -match $absolute -and
+      (Test-DreamSkinPathEqual $tokens[$entry] (Join-Path $WorkerRoot 'worker.mjs')) -and
+      $tokens[$entry+1] -ceq '--state-root' -and $tokens[$entry+2] -match $absolute -and
+      (Test-DreamSkinPathEqual $tokens[$entry+2] $StateRoot))
   }
   if ($Role -eq 'injector') {
     if ($ProcessInfo.Name -notin @('node.exe','magpie-bun.exe','bun.exe') -or $tokens.Count -ne 13) { return $false }

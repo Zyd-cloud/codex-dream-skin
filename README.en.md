@@ -41,7 +41,7 @@ Only the official Store build of Codex is supported. Portable or non-store insta
 3. Check the author and repository. Magpie marks this GitHub plugin as **unreviewed**. Read the installation prompt and install and enable the plugin if you trust the source.
 4. Open **Codex Dream Skin** from the Magpie sidebar.
 
-The version shown in Discover can lag behind GitHub. To update an existing copy, select **Update** for this plugin under **Plugins → Installed**. If a worker from 1.1.7 or earlier is still running after the update, save your work, sign out of Windows, sign back in and open Magpie to start the new version.
+The version shown in Discover can lag behind GitHub. To update an existing copy, select **Update** for this plugin under **Plugins → Installed**, then reopen the page from the sidebar. If actions keep returning `主题服务尚未就绪` after an update, restart Magpie first. If an older worker is still running, save your work, sign out of Windows, sign back in, and open Magpie.
 
 If the market entry is not visible yet, add the GitHub repository directly:
 
@@ -104,6 +104,8 @@ Starting Codex from the original entry may still recover automatically, but the 
 
 Find **Codex Dream Skin** in the Magpie sidebar and click it.
 
+Starting with 1.1.9, the page uses Magpie's local page service when available. Switching themes and loading previews through this service avoids repeated option saves that can restart the plugin host. Keep the service page's full address and the plugin's `page/connection.js` file private. Both contain a connection key for your installation.
+
 The page header shows:
 
 - Number of local themes
@@ -142,9 +144,15 @@ Codex may restart itself after an update without the debugging port the plugin n
 
 You normally do not need to restart Codex manually. The page may briefly show the injector as stale; it returns to normal automatically after recovery.
 
+## If the Magpie plugin host restarts
+
+While the plugin is enabled, the host checks the background worker periodically and tries to start it again if it exits. The page retries status checks automatically. After a restart, the worker reads saved results and can retry interrupted refreshes, catalog requests, and preview downloads.
+
+If the worker cannot confirm whether a switch, edit, deletion, or installation took effect, it will not repeat the operation automatically. If you see `无法确认上次操作结果` or a timeout, wait for the page to reconnect, then click **Refresh**. Check the active theme and local library before trying again.
+
 ## Where data is stored
 
-All user data is stored under:
+The default directory for themes, settings, and worker records is shown below.
 
 ```text
 %LOCALAPPDATA%\CodexDreamSkin\
@@ -164,6 +172,8 @@ All user data is stored under:
 | `plugin-autostart.log` | Plugin, injector, and health-check log |
 | `codex-watch.log` | Codex process lifecycle log |
 | `state.json` | Cached Codex and injector identity |
+| `page-command.json` and `claims` | Latest page request and recent operation results |
+| `page-service.json` | Local page service connection key. Keep this file private. |
 
 ## Uninstall
 
@@ -186,6 +196,8 @@ Get-Content "$s\codex-watch.log" -Tail 30
 
 | Symptom | Likely cause and action |
 | --- | --- |
+| `暂时无法连接主题服务` or `主题服务尚未就绪` | Wait for the page to reconnect. If it stays offline or shows `主题服务连接已失效`, check that the plugin is enabled and reopen it from the Magpie sidebar. |
+| `另一项操作正在进行` | Wait for the previous operation to finish. If you have multiple pages open, check the result in one of them first. |
 | Page keeps showing `state.js 尚未生成` | The plugin worker did not start. Confirm the plugin is enabled in Magpie, then restart Magpie. |
 | Skin does not apply and status shows `injector=stale` | Codex identity changed after an update or restart. Click **Refresh** and wait for automatic recovery. |
 | Taskbar shows the blue badge icon | Codex did not start through package activation. Restart it with the plugin-created `Codex` shortcut. |
@@ -200,16 +212,19 @@ The health check runs every ten minutes by default and writes a baseline once pe
 $env:CODEX_DREAM_SKIN_HEALTH_MS = "3000"
 ```
 
-## Debugging port
+## Local page service and debugging ports
 
-The default port is `9335`. The worker owns the `PORT` constant and can be overridden with the `CODEX_DREAM_SKIN_PORT` environment variable. PowerShell scripts accept `-Port`; their defaults match the worker.
+The page service listens only on `127.0.0.1:34974` by default. If `plugin-autostart.log` keeps reporting `page service unavailable` with `EADDRINUSE`, set the plugin's `port` option to an unused port (1024–65535) and reopen the page from the sidebar.
+
+The injector connects to Codex's debugging port, which defaults to `9335`. The `CODEX_DREAM_SKIN_PORT` environment variable overrides this setting.
 
 Most users do not need to change this port. If another program occupies `9335`, close it, then restart Magpie and the plugin.
 
 ## Project layout
 
 ```text
-index.mjs                 Magpie plugin entry; starts the background worker
+index.mjs                 Magpie entry point that starts the page service and checks the worker
+page-service.mjs          Local page service for status, previews, and commands
 worker.mjs                Long-lived process for bootstrap, supervision, commands, state, and health checks
 psenv.mjs                 Picks the PowerShell module path for child processes
 proclive.mjs              Liveness checks for the worker lock
@@ -222,7 +237,7 @@ docs/screenshot.png       README screenshot
 tests/                    Headless browser tests and engine regression tests
 ```
 
-The page runs in a sandboxed Magpie iframe. It has no network and no Magpie API and communicates through `state.js` for reads and `options.request` for writes. Long-running work lives in `worker.mjs`, so Magpie rebuilding the plugin host does not interrupt theme changes or injector recovery.
+The page runs in a sandboxed Magpie iframe. Magpie Web proxies requests to the local page service. If the initial page cannot load the service connection details, it can still read `state.js` and submit commands through `options.request`. This fallback can restart the plugin host on Windows.
 
 ## License
 

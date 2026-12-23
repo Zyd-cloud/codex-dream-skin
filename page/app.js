@@ -1,18 +1,12 @@
 // Page logic for the Dream Skin plugin.
 //
-// The page runs in an iframe sandboxed to `allow-scripts` with `connect-src
-// 'none'`: it cannot reach the network or magpie's API, and `fetch` is blocked.
-// Two channels are left, and this page uses both:
-//
-//   reading   `state.js` in the plugin's own folder, loaded with a <script> tag
-//             (a subresource from its own folder is allowed; only connect-src is
-//             not). The host rewrites that file after every command, so no
-//             magpie round-trip — and no plugin restart — is needed to answer.
-//   writing   `magpie.options.set({ request })`, the page's one write channel.
-//
-// The host reads `options.request`, runs the action, and republishes state.js
-// with `{ id, ok, error, message, state }`.
+// Magpie's original frame can only read sibling scripts and use its bridge.
+// Navigate that frame to the plugin's own page service when available. There,
+// service-client.js replaces the bridge and commands don't restart the host.
+// Both paths return the same { id, ok, error, message, state } snapshots.
 (() => {
+  const service = globalThis.__DREAM_SERVICE__;
+  const httpPage = /^https?:$/.test(location.protocol);
   const $ = (id) => document.getElementById(id);
   const POLL_MS = 2000;
   const CMD_TIMEOUT_MS = 60000;
@@ -64,11 +58,13 @@
   let marketQuery = "";
   const previewAsked = new Map();   // market entry id -> when it was asked for
   let previewCooldownUntil = 0;
+  let previewTimer;
 
   let state = null;          // last snapshot from state.js
   let stateRev = null;       // `rev` of the snapshot already drawn
   let pending = null;        // { id, action, at }
   let toastTimer = null;
+  let connectionMessage = "";
 
   function toast(message, bad) {
     ui.toast.textContent = message;
@@ -78,19 +74,87 @@
     toastTimer = setTimeout(() => { ui.toast.hidden = true; }, 4500);
   }
 
-  async function readOptions() {
-    try { return (await magpie.options.get()) || {}; } catch { return {}; }
+  // The connection file is published only after a successful listen. Loading
+  // it as a sibling script also works under the initial connect-src 'none'.
+  async function openService() {
+    if (!httpPage || !globalThis.magpie) return false;
+    const connection = await new Promise((resolve) => {
+      const script = document.createElement("script");
+      const timer = setTimeout(() => finish(null), 3000);
+      function finish(value) {
+        clearTimeout(timer);
+        script.remove();
+        delete globalThis.__DREAM_CONNECTION__;
+        resolve(value);
+      }
+      script.onload = () => finish(globalThis.__DREAM_CONNECTION__);
+      script.onerror = () => finish(null);
+      script.src = "./connection.js?t=" + Date.now();
+      // Magpie Web proxies appendChild for pages behind a sign-in proxy.
+      document.head.appendChild(script);
+    });
+    const { port, key } = connection || {};
+    if (!Number.isInteger(port) || port < 1 || port > 65535 ||
+        typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) return false;
+    // Web has a Magpie proxy under this page's own directory. Desktop has
+    // none. A remote browser without that proxy must never use its own port.
+    let root;
+    if (magpie.service) {
+      root = new URL(magpie.service, location.href);
+      if (root.origin !== location.origin || root.username || root.password ||
+          root.search || root.hash || !root.pathname.endsWith("/")) return false;
+    } else {
+      if (!["wails.localhost", "localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return false;
+      root = new URL("http://127.0.0.1:" + port + "/");
+    }
+    root.hash = key;
+    location.replace(root.href);
+    return true;
+  }
+
+  // Magpie starts a host on a GET of the entry HTML, not on state.js reads.
+  // Request it as a passive resource so the pending command stays in this frame.
+  function warmHost() {
+    const image = new Image();
+    image.referrerPolicy = "no-referrer";
+    image.src = "./index.html?warm=" + Date.now();
+  }
+
+  // Legacy options are one shared slot and Magpie accepts one write per
+  // second. Serialize the read/modify/write, then recheck pending at the last
+  // possible moment so a quiet thumbnail batch can't overwrite a user action.
+  let writes = Promise.resolve();
+  let nextWriteAt = 0;
+  function submit(request) {
+    if (service) return service.command(request);
+    const write = writes.then(async () => {
+      const delay = nextWriteAt - Date.now();
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+      const options = (await magpie.options.get()) || {};
+      const previous = options.request;
+      if (request.action === "market-thumbs" && (isBusy() ||
+          (previous?.id && previous.action !== "market-thumbs" && previous.id !== state?.id))) return false;
+      await magpie.options.set({ ...options, request });
+      if (httpPage) {
+        nextWriteAt = Date.now() + 1050;
+        warmHost();
+      }
+      return true;
+    });
+    writes = write.catch(() => {});
+    return write;
   }
 
   /** Load state.js with a cache-busting query and hand back what it assigned. */
   function loadState() {
+    if (service) return service.state();
     return new Promise((resolve) => {
       const script = document.createElement("script");
       script.src = `state.js?t=${Date.now()}`;
       const done = (value) => { script.remove(); resolve(value); };
       script.onload = () => done(globalThis.__DREAM_SKIN_STATE__ || null);
       script.onerror = () => done(null);
-      document.head.append(script);
+      document.head.appendChild(script);
     });
   }
 
@@ -101,7 +165,7 @@
    * Everything below derives its state from `pending` instead.
    */
   function isBusy() {
-    return pending !== null;
+    return pending !== null || Boolean(connectionMessage);
   }
 
   /** True when the in-flight command is switching to this very theme. */
@@ -138,17 +202,17 @@
   }
 
   async function sendCommand(action, themeId, expect, extra) {
-    if (pending) return;                       // one command at a time
+    if (isBusy() || !state) return;
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     pending = { id, action, themeId, expect: expect || null, at: Date.now() };
     render();                                  // reflect the block at once
-    const options = await readOptions();
     const request = { id, action };
     if (themeId) request.themeId = themeId;
     // Only `update` carries a patch, and only the fields the user changed.
     if (extra && typeof extra === "object") request.patch = extra;
     try {
-      await magpie.options.set({ ...options, request });
+      await submit(request);
+      if (pending?.id !== id) return; // A fast worker already answered.
       toast(action === "pause" ? "正在恢复官方外观…"
         : action === "market-load" ? "正在加载市场…"
         : action === "market-install" ? "正在下载主题…"
@@ -159,6 +223,7 @@
       // switch to the fast cadence until this command lands.
       wakePoller();
     } catch (error) {
+      if (pending?.id !== id) return;
       pending = null;
       render();
       toast(`操作失败：${error?.message ?? error}`, true);
@@ -181,10 +246,11 @@
     shot.className = "shot";
     if (theme.preview) {
       const img = document.createElement("img");
-      img.src = `previews/${theme.preview}`;
       img.alt = theme.name || theme.id;
       img.loading = "lazy";
       shot.append(img);
+      if (service) service.preview(img, theme.preview);
+      else img.src = "previews/" + theme.preview;
     } else {
       shot.classList.add("none");
     }
@@ -386,12 +452,19 @@
    * a thumbnail is cosmetic and blocking every control for it would be absurd.
    */
   function queueMissingPreviews(shown) {
-    if (isBusy() || Date.now() < previewCooldownUntil) return;
+    clearTimeout(previewTimer);
+    if (isBusy()) return;
     const now = Date.now();
     const need = shown
       .filter((t) => !t.preview && now - (previewAsked.get(t.id) || 0) > PREVIEW_RETRY_MS)
       .map((t) => t.id);
     if (!need.length) return;
+    if (now < previewCooldownUntil) {
+      previewTimer = setTimeout(() => {
+        queueMissingPreviews(marketView().filtered.slice(0, marketVisible));
+      }, previewCooldownUntil - now);
+      return;
+    }
 
     const batch = need.slice(0, PREVIEW_BATCH);
     batch.forEach((id) => previewAsked.set(id, now));
@@ -401,18 +474,14 @@
   async function requestPreviews(ids) {
     previewCooldownUntil = Date.now() + 4000;
     try {
-      // Read fresh, and never clobber a real command that just started.
-      const options = await readOptions();
-      if (isBusy()) return;
-      await magpie.options.set({
-        ...options,
-        request: { id: `thumbs-${Date.now().toString(36)}`, action: "market-thumbs", ids },
-      });
+      const sent = await submit({ id: `thumbs-${Date.now().toString(36)}`, action: "market-thumbs", ids });
+      if (!sent) ids.forEach((id) => previewAsked.delete(id));
     } catch {
       // Let a later render try again rather than giving up for good.
       ids.forEach((id) => previewAsked.delete(id));
       previewCooldownUntil = Date.now() + 15000;
     }
+    queueMissingPreviews(marketView().filtered.slice(0, marketVisible));
   }
 
   function renderMarket() {
@@ -447,6 +516,7 @@
 
     // Whatever just came into view without a picture, ask for it.
     queueMissingPreviews(shown);
+    service?.trimPreviews();
   }
 
   function q_count(shown, filtered, all) {
@@ -470,7 +540,8 @@
         : (state ? "还没有主题，点「刷新」或从市场安装" : "正在读取状态…");
 
     if (problem) ui.subtitle.textContent = `未就绪：${problem}。修复后点「刷新」重试。`;
-    ui.status.hidden = !state || Boolean(problem);
+    if (connectionMessage) ui.subtitle.textContent = connectionMessage;
+    ui.status.hidden = !state || Boolean(problem) || Boolean(connectionMessage);
     if (state) {
       ui.chipSkin.textContent = paused ? "皮肤：已关闭" : "皮肤：已开启";
       ui.chipSkin.className = `chip ${paused ? "off" : "on"}`;
@@ -490,7 +561,7 @@
     ui.btnApply.textContent = paused ? "应用皮肤" : "重新应用";
     ui.btnOriginal.disabled = busy || paused || !state || Boolean(problem);
     ui.btnRefresh.disabled = busy || !state;
-    ui.btnMarket.disabled = busy || Boolean(problem);
+    ui.btnMarket.disabled = busy || !state || Boolean(problem);
 
     ui.themes.replaceChildren(
       ...themes.map((t) => card(t, {
@@ -499,15 +570,22 @@
           editable: true,
         })),
     );
-    ui.themesEmpty.hidden = themes.length > 0 || Boolean(problem);
+    ui.themesEmpty.hidden = !state || themes.length > 0 || Boolean(problem);
 
     renderMarket();
   }
 
   async function poll() {
-    const snapshot = await loadState();
+    const before = connectionMessage;
+    let snapshot;
+    try {
+      snapshot = await loadState();
+      connectionMessage = !snapshot && service ? "主题服务正在准备数据，请稍候…" : "";
+    } catch (error) {
+      connectionMessage = error.message || "主题服务暂时不可用，正在重试…";
+    }
     let cleared = false;
-    let redraw = false;
+    let redraw = connectionMessage !== before;
 
     if (snapshot) {
       state = snapshot;
@@ -531,7 +609,7 @@
         // than sit behind a spinner.
         if (!pending.awaitingSince) pending.awaitingSince = Date.now();
       }
-    } else if (!state) {
+    } else if (!state && !connectionMessage) {
       ui.subtitle.textContent = "state.js 尚未生成，等插件宿主启动…";
     }
 
@@ -614,7 +692,27 @@
   /** Kick the poller right now (e.g. just after sending a command). */
   function wakePoller() { if (pollWake) { const w = pollWake; pollWake = null; w(); } }
   (async () => {
-    try { await magpie.ready; } catch {}
+    render();
+    if (!service) {
+      if (!globalThis.magpie) {
+        ui.subtitle.textContent = "连接失败，请从 Magpie 重新打开梦境皮肤。";
+        return;
+      }
+      try {
+        await magpie.ready;
+        // The first visit can start a cold host. Its connection file may
+        // arrive just after the initial HTML, especially on a new install.
+        for (const delay of httpPage ? [0, 350, 800, 1500] : []) {
+          if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+          if (await openService()) {
+            ui.subtitle.textContent = "正在连接主题服务…";
+            // Navigation can be rejected by an older embedded browser.
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            break;
+          }
+        }
+      } catch { /* The original Magpie bridge remains available. */ }
+    }
     await runPoll();
     scheduleNextPoll();
   })();

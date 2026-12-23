@@ -4,6 +4,18 @@ import path from "node:path";
 
 const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 
+// Windows can briefly deny replacement while a reader holds the old file.
+// Retry only the atomic rename, never the operation that produced the file.
+export function replaceFile(temp, target) {
+  for (let delay = 10; ; delay *= 2) {
+    try { return fs.renameSync(temp, target); }
+    catch (error) {
+      if (delay > 80 || !["EBUSY", "EPERM", "EACCES"].includes(error.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    }
+  }
+}
+
 // The managed package sits beside its registration, even in portable Magpie.
 // Do not let a different USERPROFILE in a plugin host select another install.
 export function registrationFile(root, env = process.env) {
@@ -33,7 +45,7 @@ export function installation(config, root) {
       return [{ entry, dir: path.resolve(spec) }];
     });
     const own = roots.find(({ dir }) => same(root, dir));
-    if (own) return { state: "active", entry: own.entry };
+    if (own) return { state: own.entry.off === true ? "disabled" : "active", entry: own.entry };
     const replacement = roots.find(({ dir }) => {
       try { return JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).name === "codex-dream-skin"; }
       catch { return false; }
@@ -49,6 +61,21 @@ export function missingTracker(graceMs) {
     since ??= now;
     return now - since >= graceMs;
   };
+}
+
+// Keep a service request across host replacement. Only a new options.request
+// (legacy page or CLI) supersedes it, even after old receipts are pruned.
+export function currentRequest(root, stateRoot, entry) {
+  const legacy = entry.options?.request;
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(stateRoot, "page-command.json"), "utf8"));
+    if (saved.root === root && saved.addedAt === entry.addedAt && saved.legacyId === (legacy?.id || "")) {
+      return saved.request;
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") return null;
+  }
+  return legacy;
 }
 
 // Only a confirmed registration following removal may retire a tombstone.

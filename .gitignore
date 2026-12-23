@@ -1,6 +1,8 @@
 # Generated at runtime — never commit.
 page/state.js
 page/state.js.tmp
+page/connection.js
+page/connection.js.*.tmp
 page/previews/
 
 # Bootstrap copies the icon out of the user's own Codex install into

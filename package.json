@@ -1,6 +1,6 @@
 {
   "name": "codex-dream-skin",
-  "version": "1.1.8",
+  "version": "1.1.9",
   "description": "Codex desktop theme workbench for Magpie: DreamSkin marketplace, custom appearance, bundled themes, safe theme recovery, and automatic runtime setup on Windows.",
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -12,6 +12,7 @@
     "proclive.mjs",
     "netguard.mjs",
     "installation.mjs",
+    "page-service.mjs",
     "engine",
     "launcher",
     "themes",
@@ -45,10 +46,12 @@
         "zh-TW": "Codex 夢境皮膚"
       },
       "file": "page/index.html",
+      "service": { "port": 34974, "option": "port" },
       "icon": "page/icon.svg"
     },
     "permissions": [],
     "options": {
+      "port": 34974,
       "request": {}
     },
     "name": "Dream Skin for Magpie",

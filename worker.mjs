@@ -1,23 +1,21 @@
 // Codex Dream Skin — the long-lived worker.
 //
-// Spawned detached by index.mjs and outlives it. That separation matters: the
-// plugin host is torn down and re-created every time the plugin's options are
-// written, which is exactly how the page asks for something. Keeping the work
-// here means a host restart cannot interrupt a command halfway through.
+// Windows can end the entire job when Magpie retires its plugin host. Normal
+// page actions use the local page service to avoid restarting that job. A
+// replacement worker recovers completed receipts from the state directory.
 //
 // Jobs:
 //   1. bootstrap  — deploy the engine, seed a theme, create the shortcuts
 //   2. supervise  — keep the injector alive and pointed at Codex's browser id
-//   3. serve      — poll options.request, run the action, publish page/state.js
+//   3. serve      — poll the selected request, run it, publish page/state.js
 //
-// state.js (not an options write) is how the page is answered: its own folder is
-// served to it, so a <script> tag reaches it, while `connect-src 'none'` blocks
-// fetch. Writing a file needs no magpie round-trip and so never restarts a host.
+// The page service reads the JSON inside state.js. Magpie's original frame
+// can also load it as a sibling script when the service is unavailable.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { download, fetchJson, LIMIT } from "./netguard.mjs";
-import { installation, missingTracker, registrationFile } from "./installation.mjs";
+import { installation, missingTracker, registrationFile, currentRequest, replaceFile } from "./installation.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -62,7 +60,6 @@ const COMMAND_POLL_MS = 1_500;
 const STATE_REFRESH_MS = 30_000;
 const MARKET_AUTO_REFRESH_MS = 6 * 60 * 60 * 1000;
 const BOOTSTRAP_MAX_AGE_MS = 6 * 60 * 60 * 1000;
-const CLAIM_STALE_MS = 90_000;
 // A Magpie plugin update can briefly remove the entry while it swaps files.
 // Only treat the plugin as uninstalled after it stays absent for two minutes.
 const PLUGIN_MISSING_GRACE_MS = 120_000;
@@ -331,15 +328,15 @@ function ensurePreviews(themes) {
 function readOptions() {
   if (stopped()) { stopTasks(); return null; }
   const registration = installation(PLUGINS_JSON, ROOT);
-  if (registration.state === "replaced") {
-    log("another plugin directory is now active; releasing the old worker");
+  if (registration.state === "replaced" || registration.state === "disabled") {
+    log("registration " + registration.state + "; releasing the worker");
     stopTasks();
     return null;
   }
   if (missingTooLong(registration.state)) { deactivateAfterUninstall(); return null; }
   if (registration.state !== "active") return null;
   addedAt = registration.entry.addedAt;
-  return registration.entry.options || {};
+  return { request: currentRequest(ROOT, STATE_ROOT, registration.entry) };
 }
 
 const shutdown = new AbortController();
@@ -500,6 +497,9 @@ function setup() {
   supervise();
   startHelper("watch-codex", ["-Port", String(PORT)]);
   const snapshot = buildState();
+  // Magpie may have restarted the entire process tree since the last click.
+  // Retain only the reply. Theme and injector state must come from this run.
+  if (!latestReply && snapshot.ok !== false) latestReply = recoverLastReply();
   publish({ id: "", ok: snapshot.ok !== false, error: snapshot.error, state: snapshot });
   pruneOrphanPreviews(snapshot.themes);
   if (ensurePreviews(snapshot.themes)) publish({ id: "", ok: true, state: buildState() });
@@ -568,7 +568,15 @@ function supervise() {
       supervisor = null;
       superviseInFlight = false;
     };
-    child.on("exit", clear);
+    child.on("exit", (code) => {
+      if (supervisor === child && code === 0 && !stopped() && !lastStateSnapshot?.paused &&
+          lastStateSnapshot?.cdpUp && !lastStateSnapshot.injector?.fresh) {
+        // A successful supervisor can attach after setup took its snapshot.
+        // Recheck on the next command poll instead of waiting half a minute.
+        lastPublishAt = 0;
+      }
+      clear();
+    });
     child.on("error", (error) => {
       clear();
       log(`supervise failed: ${error?.message ?? error}`);
@@ -704,7 +712,7 @@ function publish(payload) {
     }
     const body = { ...payload, ...latestReply, rev: ++publishRev };
     fs.writeFileSync(temp, `globalThis.__DREAM_SKIN_STATE__ = ${JSON.stringify(body)};\n`, "utf8");
-    fs.renameSync(temp, target);   // atomic: the page never reads a half file
+    replaceFile(temp, target);
     return true;
   } catch (error) {
     log(`publish failed: ${error?.message ?? error}`);
@@ -712,54 +720,94 @@ function publish(payload) {
   }
 }
 
+// Keep the small receipt separate from the potentially large, stale snapshot.
+// Older claims only stored success/failure, which is enough to avoid replay.
+function receipt(id, result) {
+  return {
+    id, ok: result?.ok === true,
+    error: typeof result?.error === "string" ? result.error : "",
+    message: typeof result?.message === "string" ? result.message : "",
+  };
+}
+
+function claimFiles() {
+  return fs.readdirSync(CLAIM_DIR)
+    .filter(name => /^[a-z0-9_-]{1,128}\.json$/i.test(name))
+    .map(name => ({ name, at: fs.statSync(path.join(CLAIM_DIR, name)).mtimeMs }))
+    .sort((a, b) => b.at - a.at);
+}
+
+function recoverLastReply() {
+  try {
+    for (const { name } of claimFiles()) {
+      try {
+        const record = JSON.parse(fs.readFileSync(path.join(CLAIM_DIR, name), "utf8"));
+        if (record?.done === true && name === record.id + ".json" && record.action !== "market-thumbs") {
+          return receipt(record.id, record);
+        }
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
+// Only this worker owns the slot. A previous worker cannot finish a pending
+// claim, but a thumbnail request queued by this worker can still be in flight.
+const pendingClaims = new Set();
+const retryableActions = new Set(["sync", "refresh", "market-load", "market-thumbs"]);
 function claimRequest(id, action) {
-  const claimPath = path.join(CLAIM_DIR, `${id}.json`);
+  if (pendingClaims.has(id)) return null;
+  const claimPath = path.join(CLAIM_DIR, id + ".json");
   try {
     fs.mkdirSync(CLAIM_DIR, { recursive: true });
     try {
-      const existing = fs.statSync(claimPath);
-      // A finished claim is permanent. magpie keeps the last request in its
-      // options file and never clears it, so with only the staleness window a
-      // restart after 90 s replayed whatever the user clicked last: an old
-      // market-install downloaded again, an old switch pulled a theme back.
-      try {
-        const record = JSON.parse(fs.readFileSync(claimPath, "utf8"));
-        if (record && record.done) return false;
-      } catch {}
-      // Not finished: the host must have been killed mid-command, so a retry is
-      // legitimate once the window has passed.
-      if (Date.now() - existing.mtimeMs < CLAIM_STALE_MS) return false;
-      fs.rmSync(claimPath, { force: true });
-    } catch {}
-    fs.writeFileSync(claimPath, JSON.stringify({ id, action, at: Date.now() }),
-      { encoding: "utf8", flag: "wx" });
-    const files = fs.readdirSync(CLAIM_DIR)
-      .map((name) => ({ name, at: fs.statSync(path.join(CLAIM_DIR, name)).mtimeMs }))
-      .sort((a, b) => b.at - a.at);
-    for (const stale of files.slice(30)) {
-      try { fs.rmSync(path.join(CLAIM_DIR, stale.name), { force: true }); } catch {}
+      fs.writeFileSync(claimPath, JSON.stringify({ id, action, at: Date.now() }),
+        { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      let record;
+      try { record = JSON.parse(fs.readFileSync(claimPath, "utf8")); }
+      catch (readError) { if (!(readError instanceof SyntaxError)) throw readError; }
+      if (!record || record.id !== id || record.action !== action) {
+        const reply = { ok: false, error: "操作记录损坏或不匹配，未重复执行。请刷新并核对当前状态。" };
+        // Close a broken claim too, so it cannot block every later command.
+        finishClaim(id, action, reply);
+        return { reply };
+      }
+      if (record.done === true) return { reply: receipt(id, record) };
+      // A mutation may have committed just before the host was killed. Retrying
+      // a delete or an install automatically could undo a later user change.
+      if (!retryableActions.has(action)) {
+        const reply = { ok: false, error: "后台重启，无法确认上次操作结果。请刷新核对，未生效时再重试。" };
+        finishClaim(id, action, reply);
+        return { reply };
+      }
     }
-    return true;
   } catch (error) {
-    if (error?.code === "EEXIST") return false;
-    return true;
+    // Never start a mutation without a durable claim.
+    log("claim failed: " + error.message);
+    return { reply: { ok: false, error: "无法保存或读取操作记录，本次操作未执行。" } };
   }
+  pendingClaims.add(id);
+  try {
+    for (const { name } of claimFiles().slice(30)) {
+      const key = name.slice(0, -5);
+      if (key !== latestReply?.id && !pendingClaims.has(key)) fs.rmSync(path.join(CLAIM_DIR, name), { force: true });
+    }
+  } catch {}
+  return { execute: true };
 }
 
-/**
- * Stamp a claim as handled so it is never replayed. Written after `handle()`
- * returns, success or failure: a failed command that replayed on every restart
- * would fail the same way forever and hide the error behind a fresh retry.
- */
+// Commit the reply before publishing. A crash during the write leaves the
+// original pending marker intact. The single worker writes synchronously.
 function finishClaim(id, action, outcome) {
   if (!id) return;
   try {
-    fs.writeFileSync(
-      path.join(CLAIM_DIR, `${id}.json`),
-      JSON.stringify({ id, action, at: Date.now(), done: true, ok: Boolean(outcome?.ok) }),
-      "utf8",
-    );
-  } catch {}
+    const temp = path.join(CLAIM_DIR, ".finish.tmp");
+    fs.writeFileSync(temp, JSON.stringify({ ...receipt(id, outcome), action, at: Date.now(), done: true }), "utf8");
+    replaceFile(temp, path.join(CLAIM_DIR, id + ".json"));
+  } catch (error) { log("saving reply failed: " + error.message); }
+  finally { pendingClaims.delete(id); }
 }
 
 // The community market Codex++ itself uses. 863 themes at the time of writing;
@@ -1113,26 +1161,33 @@ async function commandLoop() {
 
     if (!/^[a-z0-9_-]{1,128}$/i.test(id)) return;
     if (id === lastRequestId) return;
-    if (!claimRequest(id, request.action)) return;
-
+    const claim = claimRequest(id, request.action);
+    if (!claim) return;
     lastRequestId = id;
-    log(`request ${id}: ${request.action || "(none)"} ${request.themeId || ""}`);
-    if (setupError && request.action === "refresh") setup();
-    if (!setupError && request.action === "market-thumbs") {
-      queueThumbnailRequest(request);
+    if (claim.reply) {
+      // The current setup or an earlier poll may already have supplied it.
+      if (request.action === "market-thumbs" || latestReply?.id === id) return;
+      publish({ ...receipt(id, claim.reply), state: buildState() });
+      lastPublishAt = Date.now();
       return;
     }
-    const outcome = setupError ? { ok: false, error: setupError } : await handle(request);
+
+    log(`request ${id}: ${request.action || "(none)"} ${request.themeId || ""}`);
+    let outcome;
+    try {
+      if (setupError && request.action === "refresh") setup();
+      if (!setupError && request.action === "market-thumbs") {
+        queueThumbnailRequest(request);
+        return;
+      }
+      outcome = setupError ? { ok: false, error: setupError } : await handle(request);
+    } catch (error) {
+      outcome = { ok: false, error: String(error?.message || error) };
+    }
     if (stopped()) return;
     finishClaim(id, request.action, outcome);
     lastPublishAt = Date.now();
-    publish({
-      id,
-      ok: Boolean(outcome.ok),
-      error: outcome.error || "",
-      message: outcome.message || "",
-      state: buildState(outcome.status),
-    });
+    publish({ ...receipt(id, outcome), state: buildState(outcome.status) });
   } catch (error) {
     log(`command loop error: ${error?.message ?? error}`);
   } finally {
@@ -1161,7 +1216,7 @@ function claimWorkerSlot() {
         // The root goes in the lock so a worker from a previous install can be
         // recognised: it would keep publishing state.js into the folder it was
         // started from, and the page in the new folder would stay empty forever.
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), root: ROOT }));
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), root: ROOT, pageService: 1 }));
       } finally {
         fs.closeSync(fd);
       }

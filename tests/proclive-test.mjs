@@ -10,12 +10,12 @@
 // The first must not cost us the worker; the second must not keep us from
 // starting one.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveLockState } from "../proclive.mjs";
+import { matchesWorkerCommand, resolveLockState } from "../proclive.mjs";
 
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), "dreamskin-lock-"));
 const LOCK = path.join(WORK, "worker.pid");
@@ -39,6 +39,57 @@ function ageLock(ms) {
   fs.utimesSync(LOCK, when, when);
 }
 
+// The host rewrites a Bun child to include its own preload. Exercise both
+// probes with identical Windows command lines, including quoted paths.
+function checkWorkerCommands() {
+  const cache = path.join(WORK, "体验 01", ".cache", "magpie");
+  const root = path.join(WORK, "插件 01", "codex-dream-skin");
+  const state = path.join(WORK, "状态 01", "CodexDreamSkin");
+  const exe = path.join(cache, "bun", "1.5.0", "magpie-bun.exe");
+  const shim = path.join(cache, "plugin-host", "opens-2ca96ba4e597.js");
+  const entry = path.join(root, "worker.mjs");
+  const args = [entry, "--state-root", state];
+  const preload = ["--preload", shim];
+  const cases = [];
+  function add(label, expected, argv, runtime = exe, command = runtime) {
+    const line = [command, ...argv].map(arg => /\s/.test(arg) ? '"' + arg + '"' : arg).join(" ");
+    cases.push({ label, expected, proc: { Name: path.basename(runtime), ExecutablePath: runtime, CommandLine: line } });
+  }
+  add("ordinary Magpie worker", true, args);
+  add("ordinary Node worker", true, args, path.join(WORK, "node.exe"));
+  add("Magpie worker with host preload", true, [...preload, ...args]);
+  add("Node with preload", false, [...preload, ...args], path.join(cache, "bun", "1.5.0", "node.exe"));
+  add("standalone Bun with preload", false, [...preload, ...args], path.join(cache, "bun", "1.5.0", "bun.exe"));
+  add("mismatched executable", false, [...preload, ...args], exe, path.join(WORK, "magpie-bun.exe"));
+  add("wrong cache", false, ["--preload", path.join(WORK, "plugin-host", path.basename(shim)), ...args]);
+  add("wrong shim name", false, ["--preload", shim.replace("opens-", "other-"), ...args]);
+  add("invalid shim hash", false, ["--preload", shim.replace("2ca96ba4e597", "not-a-hash"), ...args]);
+  add("relative preload", false, ["--preload", path.relative(cache, shim), ...args]);
+  add("wrong flag", false, ["-r", shim, ...args]);
+  add("second preload", false, [...preload, ...preload, ...args]);
+  add("different entry script", false, [...preload, path.join(root, "index.mjs"), ...args]);
+  add("missing state", false, [...preload, entry]);
+  add("different state", false, [...preload, entry, "--state-root", state + "-other"]);
+  add("trailing arguments", false, [...preload, ...args, "--extra"]);
+  const ps = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", [
+    '$ErrorActionPreference = "Stop"',
+    '. (Join-Path $env:TEST_SCRIPTS "common-windows.ps1")',
+    '[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)',
+    '$fixture = [Console]::In.ReadToEnd() | ConvertFrom-Json',
+    'foreach ($c in $fixture.cases) { Test-DreamSkinHelper $c.proc $fixture.state worker $fixture.root }',
+  ].join("\n")], {
+    env: { ...process.env, TEST_SCRIPTS: fileURLToPath(new URL("../engine/scripts/", import.meta.url)) },
+    input: JSON.stringify({ root, state, cases }), encoding: "utf8", windowsHide: true, timeout: 10000,
+  });
+  check("PowerShell worker command probe ran", ps.status === 0, String(ps.error || ps.stderr));
+  const results = (ps.stdout || "").trim().split(/\r?\n/);
+  for (const [i, { label, expected, proc }] of cases.entries()) {
+    const js = matchesWorkerCommand(proc, root, state);
+    check(label, js === expected && results[i] === (expected ? "True" : "False"),
+      "expected=" + expected + " JS=" + js + " PS=" + results[i]);
+  }
+}
+
 console.log("worker lock test");
 
 // A live process whose command line mentions worker.mjs, so the probe sees it
@@ -52,6 +103,7 @@ const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)", fak
   { stdio: "ignore", windowsHide: true });
 
 try {
+  checkWorkerCommands();
   writeLock(child.pid, WORK);
   check("a fresh lock held by a live worker reads as alive",
     resolveLockState({ lockFile: LOCK, expectedRoot: WORK }).state === "alive");

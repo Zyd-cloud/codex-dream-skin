@@ -45,25 +45,44 @@ export function processExists(pid) {
   }
 }
 
-// Match the actual entry script, not another program mentioning worker.mjs
-// somewhere in its arguments. Never use probe errors as evidence of death.
+const absolute = value => typeof value === "string" && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])/i.test(value);
+const samePath = (a, b) => absolute(a) && absolute(b) && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+
+// Keep in sync with the worker branch of Test-DreamSkinHelper in lifecycle.ps1.
+export function matchesWorkerCommand({ Name, CommandLine, ExecutablePath }, root, stateRoot) {
+  if (!/^(?:node|bun|magpie-bun)\.exe$/i.test(Name) || !CommandLine) return false;
+  const tokens = Array.from(CommandLine.matchAll(/"([^"]*)"|(\S+)/g), m => m[1] ?? m[2]);
+  let script = 1;
+  if (tokens[1] === "--preload") {
+    // Magpie adds its own opens.js to Bun children. Only the host's shim
+    // from the same runtime cache can precede our entry script.
+    const [exe, , preload] = tokens;
+    if (tokens.length !== 6 || !/^magpie-bun\.exe$/i.test(Name) || !samePath(exe, ExecutablePath) ||
+        !/^magpie-bun\.exe$/i.test(path.basename(exe)) || !absolute(preload) ||
+        !/^opens-[a-f0-9]{12}\.js$/i.test(path.basename(preload))) return false;
+    const bun = path.dirname(path.dirname(exe));
+    if (path.basename(bun).toLowerCase() !== "bun" ||
+        !samePath(path.dirname(preload), path.join(path.dirname(bun), "plugin-host"))) return false;
+    script = 3;
+  }
+  if (!samePath(tokens[script], path.join(root, "worker.mjs"))) return false;
+  if (tokens.length === 2) return true; // legacy worker, no root parameter
+  return tokens.length === script + 3 && tokens[script + 1] === "--state-root" && samePath(tokens[script + 2], stateRoot);
+}
+
+// Never use probe errors as evidence of death.
 export function workerIdentity(pid, root, stateRoot) {
   if (!Number.isInteger(pid) || pid <= 0 || !root) return "unknown";
   try {
     const out = spawnSync("powershell.exe", [
       "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
       '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n' +
-      'Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '" -ErrorAction Stop | Select-Object Name,CommandLine | ConvertTo-Json -Compress',
+      'Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '" -ErrorAction Stop | Select-Object Name,CommandLine,ExecutablePath | ConvertTo-Json -Compress',
     ], { encoding: "utf8", timeout: 6000, windowsHide: true });
     if (out.error || out.status !== 0) return "unknown";
     const p = JSON.parse(out.stdout);
-    if (!p?.CommandLine) return "unknown";
-    if (!/^(?:node|bun|magpie-bun)\.exe$/i.test(p.Name)) return "mismatch";
-    const tokens = Array.from(p.CommandLine.matchAll(/"([^"]*)"|(\S+)/g), m => m[1] ?? m[2]);
-    const eq = (a, b) => a && path.isAbsolute(a) && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
-    if (!eq(tokens[1], path.join(root, 'worker.mjs'))) return "mismatch";
-    if (tokens.length === 2) return "match"; // legacy worker, no root parameter
-    return tokens.length === 4 && tokens[2] === '--state-root' && eq(tokens[3], stateRoot) ? "match" : "mismatch";
+    if (!p?.CommandLine || !p.Name || (!p.ExecutablePath && /--preload/.test(p.CommandLine))) return "unknown";
+    return matchesWorkerCommand(p, root, stateRoot) ? "match" : "mismatch";
   } catch { return "unknown"; }
 }
 

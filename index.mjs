@@ -1,13 +1,8 @@
 // Codex Dream Skin — magpie plugin entry.
 //
-// magpie tears this host down and re-creates it every time the plugin's options
-// are written, which is exactly how the page asks for something. So the entry
-// does almost nothing: it makes sure the detached worker is running and returns.
-// All long-lived work (bootstrap, injector supervision, command handling) lives
-// in worker.mjs, where a host restart cannot interrupt it.
-//
-// This mirrors how magpie-ssh-remote is built: `index.mjs` spawns a detached
-// helper and returns `{}`.
+// Serve the management page through Magpie's loopback service and supervise
+// one worker. On Windows an old host's entire job can be closed after this
+// host has already started, even for a detached child.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -17,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { desktopModulePath } from "./psenv.mjs";
 import { installation, prepareInstall, registrationFile } from "./installation.mjs";
 import { resolveLockState } from "./proclive.mjs";
+import { startPageService, DEFAULT_PORT } from "./page-service.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WORKER = path.join(ROOT, "worker.mjs");
@@ -35,6 +31,8 @@ const LOCK_STALE_MS = 60_000;
 // instead of one per click.
 let lastForeignWorker = 0;
 const PLUGINS_JSON = registrationFile(ROOT);
+let monitor, service;
+let lastStart = 0;
 
 function log(message) {
   try {
@@ -70,6 +68,8 @@ function workerIsRunning() {
 }
 
 function startWorker() {
+  if (Date.now() - lastStart < 4000) return;
+  lastStart = Date.now();
   if (!fs.existsSync(WORKER)) {
     log("worker.mjs is missing; nothing to start");
     return;
@@ -89,6 +89,7 @@ function startWorker() {
         CODEX_DREAM_SKIN_WORKER: "1",
       },
     });
+    child.once("error", error => log("worker launch failed: " + error.message));
     child.unref();
     log(`spawned worker (${process.execPath})`);
   } catch (error) {
@@ -110,7 +111,23 @@ function isPreviewHost() {
     || /magpie-preview-/i.test(process.cwd() || "");
 }
 
-export default async function CodexDreamSkinPlugin() {
+function checkWorker() {
+  // A fresh lock can belong to the previous host while it drains an active
+  // request. Periodic checks also cover a crash during bootstrap, before the
+  // worker could start its own guardian. Never resuscitate an uninstalled copy.
+  const registration = installation(PLUGINS_JSON, ROOT);
+  if (registration.state === "disabled" || registration.state === "replaced" || registration.state === "missing") {
+    clearInterval(monitor);
+    monitor = undefined;
+    service?.close();
+    service = undefined;
+    return;
+  }
+  if (registration.state !== "active" || fs.existsSync(path.join(STATE_ROOT, "uninstalled.json"))) return;
+  if (!workerIsRunning()) startWorker();
+}
+
+export default async function CodexDreamSkinPlugin(_input, options = {}) {
   if (isPreviewHost()) {
     log("preview host: not starting a worker");
     return {};
@@ -119,6 +136,16 @@ export default async function CodexDreamSkinPlugin() {
     log(`no confirmed active registration at ${ROOT}; startup deferred`);
     return {};
   }
-  if (!workerIsRunning()) startWorker();
+  if (!monitor) {
+    checkWorker();
+    monitor = setInterval(checkWorker, 4000);
+    monitor.unref();
+  }
+  if (!service) {
+    try {
+      service = startPageService({ root: ROOT, stateRoot: STATE_ROOT, registration: PLUGINS_JSON,
+        port: Number(options?.port ?? DEFAULT_PORT), log });
+    } catch (error) { log("page service start failed: " + error.message); }
+  }
   return {};
 }
