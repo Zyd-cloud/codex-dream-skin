@@ -49,7 +49,10 @@ try {
   fs.mkdirSync(installed, { recursive: true });
   assert.equal(registrationFile(installed, { XDG_CONFIG_HOME: other }), config);
   assert.equal(registrationFile(installed, { CODEX_DREAM_SKIN_PLUGINS_JSON: 'override' }), 'override');
-  assert.equal(registrationFile(root, { XDG_CONFIG_HOME: other }), path.join(other, 'magpie', 'plugins.json'));
+  // This suite can itself run inside Magpie's node_modules. Use a distinct
+  // checkout for the unmanaged-path case, independent of the runner's path.
+  const checkout = path.join(work, 'source', 'codex-dream-skin');
+  assert.equal(registrationFile(checkout, { XDG_CONFIG_HOME: other }), path.join(other, 'magpie', 'plugins.json'));
   fs.mkdirSync(state);
   write(path.join(installed, 'package.json'), { name:'codex-dream-skin' });
   write(config, { plugins:[{ spec:'github:example/codex-dream-skin.git#topic/test' }] });
