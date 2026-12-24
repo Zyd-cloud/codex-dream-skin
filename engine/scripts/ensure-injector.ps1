@@ -517,13 +517,14 @@ if (-not $browserId) {
 
 if (Test-DreamSkinRemoved $root) { exit 0 }
 if ((Test-InjectorRunning) -and (Test-InjectorIdentityCurrent)) {
-  if ($Force -or $ForceRelaunch) {
-    Write-Log "resume: CDP is up and injector is attached to the current browser; skin enabled"
-  }
-  if ($Force) {
-    @{ ok = $true; mode = 'cdp-live'; injectorStarted = $false; browserId = $browserId } | ConvertTo-Json -Compress
-  }
-  exit 0
+  if (-not ($Force -or $ForceRelaunch)) { exit 0 }
+  # Explicit "Apply again": the running injector can be attached while the page
+  # no longer shows the theme (a renderer reload drops the injected style, and
+  # an unchanged theme never produces a repaint). Restarting it re-injects into
+  # the live page, which is what the button promises. Reporting success without
+  # this is how "re-apply" looked broken.
+  Write-Log "resume: restarting the injector to re-apply the active theme to the open page"
+  Stop-Injector
 }
 
 if (Test-InjectorRunning) {
