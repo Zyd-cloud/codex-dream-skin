@@ -11,11 +11,11 @@ function New-DreamSkinMutex {
 }
 
 function Enter-DreamSkinOperationLock {
-  param([string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'), [string]$Purpose = 'Operation', [switch]$Optional)
+  param([string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'), [string]$Purpose = 'Operation', [switch]$Optional, [int]$WaitMilliseconds = 0)
   $mutex = New-DreamSkinMutex $StateRoot $Purpose
   $acquired = $false
   try {
-    $acquired = $mutex.WaitOne(0)
+    $acquired = $mutex.WaitOne([math]::Max(0, $WaitMilliseconds))
   } catch [System.Threading.AbandonedMutexException] {
     $acquired = $true
   }

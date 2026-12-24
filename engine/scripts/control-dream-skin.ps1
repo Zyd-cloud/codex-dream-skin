@@ -1,4 +1,4 @@
-# Single entry point the magpie plugin calls. Every action prints exactly one
+﻿# Single entry point the magpie plugin calls. Every action prints exactly one
 # line of JSON on stdout and never throws, so the plugin host can parse it
 # without special-casing failures.
 #
@@ -24,6 +24,8 @@ param(
   [string]$EngineRoot,
   # Same CDP port the plugin decided; the default matches it for a manual run.
   [int]$Port = 9335,
+  # For resume: force a CDP relaunch even if the port already responds.
+  [switch]$ForceRelaunch,
   # Fields the 'update' action may change. Empty means "leave it alone", so the
   # caller can send just the one thing the user edited.
   [string]$Name,
@@ -321,6 +323,7 @@ try {
       if ($m.Success) { $injectorBrowserId = $m.Groups[1].Value }
     }
     $codex = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction SilentlyContinue)
+    $codexCdp = [bool](@($codex | Where-Object { $_.CommandLine -and $_.CommandLine -like "*remote-debugging-port=$Port*" }).Count)
     return [ordered]@{
       ok            = $true
       stateRoot     = $StateRoot
@@ -331,7 +334,43 @@ try {
       injectorFresh = [bool]($browserId -and $injectorBrowserId -and ($browserId -eq $injectorBrowserId))
       codexRunning  = ($codex.Count -gt 0)
       cdpUp         = [bool]$browserId
+      codexCdp      = $codexCdp
       previewDir    = $PreviewDir
+    }
+  }
+
+  # Run the injector supervisor (ensure-injector.ps1) in its own powershell.exe
+  # process, never under the mutating Operation lock: ensure-injector takes its
+  # own Ensure lock and may run for a minute while relaunching Codex.
+  function Invoke-InjectorEnsure {
+    param([switch]$RelaunchCdp)
+    $scriptPath = Join-Path $scripts 'ensure-injector.ps1'
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+      return @{ ok = $false; reason = 'ensure-injector.ps1 is not deployed' }
+    }
+    # Never name this $args: PowerShell fills the automatic $args array, which
+    # would silently replace our argument list.
+    $psArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-File', $scriptPath, '-StateRoot', $StateRoot, '-Port', "$Port",
+      '-Force', '-WaitLockMilliseconds', '45000')
+    if ($RelaunchCdp) { $psArgs += '-ForceRelaunch' }
+    try {
+      $output = & powershell.exe @psArgs 2>&1
+      $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+      $lastLine = ($output | ForEach-Object { "$_" } | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1)
+      $parsed = $null
+      if ($lastLine) { try { $parsed = $lastLine | ConvertFrom-Json -ErrorAction Stop } catch {} }
+      if ($parsed -and $parsed.ok -eq $true) { return @{ ok = $true; mode = "$($parsed.mode)" } }
+      $reason = if ($parsed -and $parsed.reason) { "$($parsed.reason)" } else {
+        $text = ($output | ForEach-Object { "$_" }) -join ' '
+        if ($exitCode -eq 3) { '另一项恢复操作正在运行，请稍后再试' }
+        elseif ($text.Trim()) { $text.Trim() }
+        else { "皮肤引擎恢复失败（退出码 $exitCode）" }
+      }
+      if ($reason.Length -gt 400) { $reason = $reason.Substring(0, 400) }
+      return @{ ok = $false; reason = $reason }
+    } catch {
+      return @{ ok = $false; reason = "$($_.Exception.Message)" }
     }
   }
 
@@ -393,8 +432,47 @@ try {
       Write-Result @{ ok = $true; paused = $true; deactivated = $true }
     }
     'resume' {
-      Set-DreamSkinPaused -Paused $false -StateRoot $StateRoot | Out-Null
-      Write-Result @{ ok = $true; paused = $false; active = (Get-ActiveThemeId) }
+      # Decide which recovery path applies BEFORE changing anything: is Codex
+      # running with our CDP endpoint right now?
+      $before = Get-StatusPayload
+      $cdpReady = [bool]($before.codexCdp -and $before.cdpUp) -and -not $ForceRelaunch
+
+      # Release the theme-store lock before calling ensure-injector.ps1, which
+      # serializes on its own Ensure mutex and may take over a minute when it
+      # has to relaunch Codex.
+      if ($operationLock) {
+        Exit-DreamSkinOperationLock -Mutex $operationLock
+        $operationLock = $null
+      }
+
+      if ($cdpReady) {
+        # Path A: Codex already has CDP open. Never restart Codex; unpause and
+        # make sure the injector is attached to this browser instance.
+        Set-DreamSkinPaused -Paused $false -StateRoot $StateRoot | Out-Null
+        $ensured = Invoke-InjectorEnsure -RelaunchCdp:$false
+        if (-not $ensured.ok) { Fail ("Codex 已开启 CDP，但注入器恢复失败：" + $ensured.reason) }
+        $msg = if ($before.paused) { '皮肤已启用（Codex 已开启 CDP，未重启）' } else { '皮肤已重新应用（Codex 已开启 CDP，未重启）' }
+        $current = Get-StatusPayload
+        if (-not $current.injectorFresh) { Fail '注入器已启动但尚未绑定到当前 Codex 实例，请稍后再试' }
+        Write-Result @{ ok = $true; mode = 'cdp-existing'; restarted = $false; message = $msg; paused = $current.paused; active = $current.active }
+      } else {
+        # Path B: Codex is running without CDP (or not running). The skin
+        # cannot attach to it, so relaunch Codex with CDP via the launcher
+        # instead of pretending that deleting the pause file applied a skin.
+        Set-DreamSkinPaused -Paused $false -StateRoot $StateRoot | Out-Null
+        $ensured = Invoke-InjectorEnsure -RelaunchCdp:$true
+        if (-not $ensured.ok) {
+          Fail ("Codex 当前未开启调试端口（CDP），已尝试自动以 CDP 重启恢复，但未成功：" + $ensured.reason)
+        }
+        $current = Get-StatusPayload
+        if (-not ($current.codexCdp -and $current.cdpUp)) {
+          Fail 'Codex 重启后仍未开启调试端口（CDP），皮肤无法注入，请查看 launch.log'
+        }
+        if (-not $current.injectorFresh) {
+          Fail 'Codex 已开启调试端口，但注入器未能完成绑定，请再点一次「重新应用」'
+        }
+        Write-Result @{ ok = $true; mode = 'cdp-relaunched'; restarted = $true; message = '已重启 Codex 开启调试端口并应用皮肤'; paused = $current.paused; active = $current.active }
+      }
     }
     'delete' {
       $directory = Resolve-SavedThemeDirectory -Id $ThemeId

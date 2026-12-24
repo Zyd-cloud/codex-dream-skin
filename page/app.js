@@ -213,7 +213,13 @@
     try {
       await submit(request);
       if (pending?.id !== id) return; // A fast worker already answered.
+      const snapshot = state?.state || {};
+      const codexHasCdp = typeof snapshot.codexCdp === "boolean"
+        ? snapshot.codexCdp
+        : Boolean(snapshot.cdpUp);
       toast(action === "pause" ? "正在恢复官方外观…"
+        : action === "resume"
+          ? (codexHasCdp ? "正在重新连接注入器并应用皮肤…" : "Codex 当前未开启 CDP，正在重启 Codex 并应用皮肤（约需半分钟）…")
         : action === "market-load" ? "正在加载市场…"
         : action === "market-install" ? "正在下载主题…"
         : action === "delete" ? "正在删除…"
@@ -545,8 +551,16 @@
     if (state) {
       ui.chipSkin.textContent = paused ? "皮肤：已关闭" : "皮肤：已开启";
       ui.chipSkin.className = `chip ${paused ? "off" : "on"}`;
-      ui.chipCodex.textContent = `Codex：${snapshot.codexRunning ? "运行中" : "未运行"}`;
-      ui.chipCodex.className = `chip ${snapshot.codexRunning ? "on" : "off"}`;
+      const codexHasCdp = typeof snapshot.codexCdp === "boolean"
+        ? snapshot.codexCdp
+        : Boolean(snapshot.cdpUp);
+      ui.chipCodex.textContent = !snapshot.codexRunning
+        ? "Codex：未运行"
+        : (codexHasCdp ? "Codex：CDP 已开启" : "Codex：无 CDP");
+      ui.chipCodex.className = `chip ${snapshot.codexRunning && codexHasCdp ? "on" : "off"}`;
+      ui.chipCodex.title = codexHasCdp
+        ? "Codex 已带调试端口启动"
+        : "Codex 未带调试端口启动，点「重新应用」可切换为 CDP 模式";
       ui.chipInjector.textContent = snapshot.injector
         ? `注入器：${snapshot.injector.fresh ? "正常" : "待刷新"}`
         : "注入器：未运行";
@@ -559,6 +573,10 @@
     // a snapshot has arrived yet — nothing is clickable before the first one.
     ui.btnApply.disabled = busy || !state || Boolean(problem);
     ui.btnApply.textContent = paused ? "应用皮肤" : "重新应用";
+    const applyCdp = typeof snapshot.codexCdp === "boolean" ? snapshot.codexCdp : Boolean(snapshot.cdpUp);
+    ui.btnApply.title = !applyCdp
+      ? "Codex 未开启调试端口（CDP），点击将以 CDP 模式重启 Codex 并应用皮肤"
+      : "Codex 已开启调试端口（CDP），点击会直接重新应用皮肤，不重启 Codex";
     ui.btnOriginal.disabled = busy || paused || !state || Boolean(problem);
     ui.btnRefresh.disabled = busy || !state;
     ui.btnMarket.disabled = busy || !state || Boolean(problem);
@@ -619,7 +637,8 @@
       toast("命令已执行，但界面状态没对上，请点「刷新」再看一次", true);
     }
 
-    if (pending && Date.now() - pending.at > CMD_TIMEOUT_MS) {
+    const timeoutMs = pending?.action === "resume" ? 240000 : CMD_TIMEOUT_MS;
+    if (pending && Date.now() - pending.at > timeoutMs) {
       pending = null;
       cleared = true;
       toast("操作超时，请确认 magpie 里该插件已启用", true);

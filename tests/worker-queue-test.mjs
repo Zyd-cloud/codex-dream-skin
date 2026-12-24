@@ -36,13 +36,18 @@ fs.writeFileSync(file('engine/scripts/bootstrap-dream-skin.ps1'), [
   'if (Test-Path -LiteralPath (Join-Path $StateRoot "fixed")) { @{ok=$true} | ConvertTo-Json -Compress }',
   'else { @{ok=$false;error="setup failure"} | ConvertTo-Json -Compress }',
 ].join('\r\n'));
-fs.writeFileSync(file('engine/scripts/control-dream-skin.ps1'), [
+// Prepend a BOM: Windows PowerShell 5.1 reads a BOM-less script as ANSI and
+// mangles the Chinese reply string, which breaks the mock's quoting.
+fs.writeFileSync(file('engine/scripts/control-dream-skin.ps1'), '\uFEFF' + [
   'param($Action, $StateRoot, $ThemeId, $PreviewDir, $Port, [switch]$WithStatus)',
+  // The real engine prints UTF-8 regardless of the console code page.
+  '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
   '$active = Join-Path $StateRoot "active.txt"',
   'if ($Action -in @("switch", "delete", "refresh-previews")) { [IO.File]::AppendAllText((Join-Path $StateRoot "writes.txt"), $Action + "/") }',
   'if ($Action -eq "switch") { [IO.File]::WriteAllText($active, $ThemeId) }',
   '$status = @{ok=$true; active=[IO.File]::ReadAllText($active); themes=@()}',
-  'if ($WithStatus) { @{ok=$true; status=$status} | ConvertTo-Json -Compress } else { $status | ConvertTo-Json -Compress }',
+  '$msg = if ($Action -eq "resume") { "皮肤已重新应用（Codex 已开启 CDP，未重启）" } else { "" }',
+  'if ($WithStatus) { @{ok=$true; message=$msg; status=$status} | ConvertTo-Json -Compress } else { $status | ConvertTo-Json -Compress }',
 ].join('\r\n'));
 fs.writeFileSync(file('active.txt'),'first');
 fs.writeFileSync(file('market.json'),JSON.stringify([{id:'ver_one',themeId:'one',preview:'missing.jpg'}]));
@@ -117,6 +122,14 @@ try {
   assert.equal(read().state.active,'second');
   assert.doesNotMatch(fs.readFileSync(file('plugin-autostart.log'),'utf8'),/publish failed/);
 
+  // A resume while no command is pending must carry the engine's own reply
+  // through to the page instead of the old generic "皮肤已重新应用".
+  request({id:'resume-1',action:'resume'});
+  await waitFor(()=>read().id==='resume-1','resume command');
+  assert.equal(read().ok,true);
+  assert.equal(read().message,'皮肤已重新应用（Codex 已开启 CDP，未重启）');
+  assert.equal(read().state.active,'second');
+
   // Kill the actual worker in the exact gap between saving and publishing a
   // switch. Even if state.js is gone, restart must answer without switching.
   request({id:'crash-1',action:'switch',themeId:'third'});
@@ -125,7 +138,9 @@ try {
   assert.equal(saved.done,true);
   assert.equal(saved.ok,true);
   assert.match(saved.message,/third/);
-  assert.equal(read().id,'switch-1');
+  // The crashed switch has not published yet, so the page still shows the
+  // most recent reply, which is now the resume above.
+  assert.equal(read().id,'resume-1');
   const writes = () => fs.readFileSync(file('writes.txt'),'utf8');
   const afterSwitch = writes();
   assert.equal(afterSwitch, 'refresh-previews/switch/switch/');
@@ -194,5 +209,6 @@ try {
   console.log('Switch completed before preview, reply survived refresh, worker released lock');
 } finally {
   if (child.exitCode===null) child.kill();
-  fs.rmSync(work,{recursive:true,force:true,maxRetries:5});
+  if (process.env.KEEP_QUEUE_WORK) console.log('kept work dir: '+work);
+  else fs.rmSync(work,{recursive:true,force:true,maxRetries:20,retryDelay:200});
 }

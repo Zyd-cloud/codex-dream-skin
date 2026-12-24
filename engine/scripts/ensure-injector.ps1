@@ -19,12 +19,18 @@ param(
   # The CDP port to keep alive. The plugin passes its own value so the number is
   # defined in one place; the default matches it for a manual run.
   [int]$Port = 9335,
-  [string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin')
+  [string]$StateRoot = (Join-Path $env:LOCALAPPDATA 'CodexDreamSkin'),
+  # Explicit user action ("Apply again"): skip the cooldown, never leave Codex
+  # paused, and fail loudly if the CDP endpoint or injector cannot be brought up.
+  [switch]$Force,
+  [switch]$ForceRelaunch,
+  [int]$WaitLockMilliseconds = 0
 )
 
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'common-windows.ps1')
+. (Join-Path $PSScriptRoot 'theme-windows.ps1')
 if (Test-DreamSkinRemoved $StateRoot) { exit 0 }
 $root = $StateRoot
 $stateFile = Join-Path $root 'state.json'
@@ -37,7 +43,12 @@ $port = $Port
 # How long to wait before relaunching a Codex that is running without CDP.
 # Relaunching closes the user's windows, so it must not happen on every tick.
 $relaunchCooldownFile = Join-Path $root 'plugin-relaunch-cooldown.txt'
-$relaunchCooldownMinutes = 10
+# An attempt that actually completed without bringing CDP up backs off for a few
+# minutes. An attempt that was killed mid-flight (for example when Magpie restarts
+# its plugin host during a plugin update) never reaches completion and must not
+# lock future recovery out for ten minutes.
+$relaunchCooldownMinutes = 3
+$relaunchInProgressFile = Join-Path $root 'plugin-relaunch-in-progress.json'
 
 function Write-Log {
   param([string]$Message)
@@ -245,36 +256,57 @@ function Sync-CodexIdentity {
 }
 
 function Test-RelaunchCooling {
+  if ($Force -or $ForceRelaunch) { return $false }
   if (-not (Test-Path -LiteralPath $relaunchCooldownFile -PathType Leaf)) { return $false }
   try {
-    $last = [datetime]::Parse((Get-Content -LiteralPath $relaunchCooldownFile -Raw).Trim())
+    $raw = (Get-Content -LiteralPath $relaunchCooldownFile -Raw -Encoding UTF8).Trim()
+    # Legacy versions wrote the cooldown file BEFORE launching and left a bare
+    # timestamp behind when Magpie restarted the plugin host and killed the
+    # launcher. Those orphaned markers are not real failures: discard them.
+    if (-not $raw.StartsWith('{')) {
+      Remove-Item -LiteralPath $relaunchCooldownFile -Force -ErrorAction SilentlyContinue
+      return $false
+    }
+    $record = $raw | ConvertFrom-Json -ErrorAction Stop
+    if ($record.completedFailure -ne $true -or -not $record.at) {
+      Remove-Item -LiteralPath $relaunchCooldownFile -Force -ErrorAction SilentlyContinue
+      return $false
+    }
+    $last = [datetime]::Parse("$($record.at)")
     return ((Get-Date) - $last).TotalMinutes -lt $relaunchCooldownMinutes
   } catch { return $false }
 }
 
 function Set-RelaunchCooldown {
   try {
-    [System.IO.File]::WriteAllText($relaunchCooldownFile,
-      (Get-Date).ToString('o'), (New-Object System.Text.UTF8Encoding($false)))
+    $payload = @{ completedFailure = $true; at = (Get-Date).ToString('o'); reason = "$script:relaunchError" } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($relaunchCooldownFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
+    Remove-Item -LiteralPath $relaunchInProgressFile -Force -ErrorAction SilentlyContinue
   } catch {}
+}
+
+function Set-RelaunchInProgress {
+  try {
+    [System.IO.File]::WriteAllText($relaunchInProgressFile, (@{ startedAt = (Get-Date).ToString('o'); pid = $PID } | ConvertTo-Json -Compress),
+      (New-Object System.Text.UTF8Encoding($false)))
+  } catch {}
+}
+
+function Clear-RelaunchState {
+  try { Remove-Item -LiteralPath $relaunchCooldownFile -Force -ErrorAction SilentlyContinue } catch {}
+  try { Remove-Item -LiteralPath $relaunchInProgressFile -Force -ErrorAction SilentlyContinue } catch {}
 }
 
 # --- the actual work -------------------------------------------------------
 
 # Two ticks (the plugin's keepalive and a manual run) can overlap, and both
 # would then start an injector. A named mutex makes the whole body exclusive.
-$mutex = Enter-DreamSkinOperationLock -StateRoot $root -Purpose Ensure -Optional
-if (-not $mutex) { exit 0 }
-try {
-
-if ((Test-InjectorRunning) -and (Test-InjectorIdentityCurrent)) { exit 0 }
-# Still refresh existing package metadata when no matching injector is up.
-Sync-CodexIdentity
-
-if (-not (Test-Path -LiteralPath $injector -PathType Leaf)) {
-  Write-Log "injector not installed at $injector"
+$mutex = Enter-DreamSkinOperationLock -StateRoot $root -Purpose Ensure -Optional:($WaitLockMilliseconds -le 0) -WaitMilliseconds $WaitLockMilliseconds
+if (-not $mutex) {
+  if ($Force) { Write-Log "forced ensure timed out waiting for the ensure lock"; exit 3 }
   exit 0
 }
+try {
 
 # Step 1: Codex must be running with a CDP endpoint.
 #
@@ -289,56 +321,34 @@ if (-not (Test-Path -LiteralPath $injector -PathType Leaf)) {
 $absentSinceFile = Join-Path $root 'codex-absent-since.txt'
 $relaunchAfterSeconds = 25
 $startupGraceSeconds = 6
+$attemptStartedAt = $null
+$relaunchError = $null
 
-if (-not (Test-PortUp)) {
-  if (Test-Path -LiteralPath $pauseFile) { exit 0 }
+function Invoke-CodexCdpRebuild {
+  param([switch]$ForceRelaunchNow)
+  if (Test-DreamSkinRemoved $root) { throw 'Plugin is uninstalled.' }
+  Set-RelaunchInProgress
+  $script:attemptStartedAt = Get-Date
+  $script:relaunchError = $null
   $absentFor = 0
   $now = Get-Date
   $codexProcesses = @(Get-CodexProcesses)
   $codexAge = Get-OldestCodexProcessAge -Processes $codexProcesses
-  # A Codex update often restarts with no CDP flag. If the process has already
-  # settled, there is no reason to wait 25 seconds: rebuild it immediately.
-  # The short grace only covers a genuine cold start where the window is still
-  # being created, so we do not race a user clicking the app.
-  if ($codexProcesses.Count -gt 0 -and $codexAge -ge $startupGraceSeconds) {
-    Write-Log "Codex is running without CDP and has settled (${codexAge:n0}s); restarting it now"
-    try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
-  } else {
-  if ($codexProcesses.Count) { exit 0 }
-  $absentSince = $null
-  if (Test-Path -LiteralPath $absentSinceFile -PathType Leaf) {
-    try { $absentSince = [datetime]::Parse((Get-Content -LiteralPath $absentSinceFile -Raw).Trim()) } catch { $absentSince = $null }
-  }
-  if (-not $absentSince) {
-    try {
-      [System.IO.File]::WriteAllText($absentSinceFile, $now.ToString('o'), (New-Object System.Text.UTF8Encoding($false)))
-    } catch {}
-    Write-Log "no CDP endpoint on port $port; waiting for Codex to be started from the shortcut"
-    exit 0
-  }
-
-  $absentFor = ($now - $absentSince).TotalSeconds
-  if ($absentFor -lt $relaunchAfterSeconds) {
-    Write-Log ("no CDP endpoint on port {0}; absent {1:n0}s, will relaunch at {2}s" -f $port, $absentFor, $relaunchAfterSeconds)
-    exit 0
-  }
-  }
-
-  # A relaunch that failed (Codex refused CDP, port stayed down) must not be
-  # retried every 90 s: that would close the user's Codex over and over. Back
-  # off to the cooldown window after each attempt.
-  if (Test-RelaunchCooling) {
-    Write-Log ("relaunch on cooldown for {0} more min after a recent attempt" -f $relaunchCooldownMinutes)
-    exit 0
-  }
-  Set-RelaunchCooldown
-
-  # Long enough absent: bring Codex back, with the CDP flag the skin needs.
   try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
+  if ($ForceRelaunchNow) {
+    $absentFor = $codexAge
+    if ($codexProcesses.Count -gt 0) {
+      Write-Log ("Codex is running without CDP; forcing a CDP relaunch now (age {0:n0}s)" -f $codexAge)
+    } else {
+      Write-Log "Codex is not running; starting it through the launcher with CDP now"
+    }
+  }
+
   $exe = Get-CodexExe
   if (-not $exe) {
-    Write-Log "Codex executable not found"
-    exit 0
+    $script:relaunchError = "Codex executable not found"
+    Write-Log $relaunchError
+    return $false
   }
   try {
     # Go through the launcher rather than Start-Process: it activates the app
@@ -346,54 +356,177 @@ if (-not (Test-PortUp)) {
     # app's own logo instead of the icon embedded in ChatGPT.exe.
     if (Test-DreamSkinRemoved $root) { exit 0 }
     $launcher = Join-Path $root 'launch-codex.ps1'
-    if (Test-Path -LiteralPath $launcher -PathType Leaf) {
-      # A PowerShell script does not reliably update LASTEXITCODE on success.
-      # Clear stale native-command state before invoking the launcher so an
-      # explicit non-zero exit from the recovery path is the only failure.
-      $global:LASTEXITCODE = 0
-      & $launcher -Port $port
-      $launcherExit = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
-      if ($launcherExit -ne 0) {
-        Write-Log "Codex launcher failed with exit code $launcherExit"
-        exit 0
-      }
-      Write-Log "Codex had been absent for $([math]::Round($absentFor))s; launched it through the launcher on port $port"
-    } else {
-      Start-Process -FilePath $exe -ArgumentList @('--remote-debugging-address=127.0.0.1', "--remote-debugging-port=$port")
-      Write-Log "Codex had been absent for $([math]::Round($absentFor))s; launched it with CDP on port $port (no launcher available)"
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+      $script:relaunchError = "Codex launcher is missing at $launcher"
+      Write-Log $relaunchError
+      return $false
     }
+    # Run the launcher in a child powershell.exe so an exit statement or a
+    # non-zero exit code from the script never unwinds the supervisor and is
+    # reported through $LASTEXITCODE reliably.
+    $psArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $launcher, '-Port', "$port", '-Cdp')
+    $output = & powershell.exe @psArgs 2>&1
+    $launcherExit = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+    if ($launcherExit -ne 0) {
+      $detail = (@($output | ForEach-Object { "$_" }) -join ' ').Trim()
+      $script:relaunchError = "Codex launcher failed with exit code $launcherExit" + $(if ($detail) { ": $detail" } else { '' })
+      Write-Log $relaunchError
+      return $false
+    }
+    Write-Log "launcher invoked for CDP on port $port (Codex had been running/absent for $([math]::Round($absentFor))s); waiting for CDP"
   } catch {
-    Write-Log "failed to launch Codex: $($_.Exception.Message)"
-    exit 0
+    $script:relaunchError = "failed to launch Codex: $($_.Exception.Message)"
+    Write-Log $relaunchError
+    return $false
   }
 
-  $deadline = (Get-Date).AddSeconds(45)
+  $deadline = (Get-Date).AddSeconds(60)
   while (-not (Test-PortUp) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
   if (-not (Test-PortUp)) {
-    Write-Log "Codex did not expose CDP on port $port within 45s"
+    $script:relaunchError = "Codex did not expose CDP on port $port within 60s"
+    Write-Log $relaunchError
+    return $false
+  }
+  # Give the browser identity endpoint a moment to respond, and verify the
+  # command line really carries our CDP port rather than another process's port.
+  $browserId = Get-BrowserIdWithRetry
+  if (-not $browserId -and -not (Test-CodexWithCdp)) {
+    $script:relaunchError = "CDP port $port answered but Codex is not running with CDP arguments"
+    Write-Log $relaunchError
+    return $false
+  }
+  return $true
+}
+
+function Write-EnsureFailure {
+  param([string]$Reason, [int]$Code = 1)
+  Write-Log $Reason
+  if ($Force) {
+    @{ ok = $false; code = $Code; reason = $Reason } | ConvertTo-Json -Compress
+    exit $Code
+  }
+  exit 0
+}
+
+if (-not (Test-Path -LiteralPath $injector -PathType Leaf)) {
+  Write-EnsureFailure "injector not installed at $injector" 1
+}
+
+$shouldRebuild = $false
+$forceRelaunchNow = [bool]$ForceRelaunch
+if (-not (Test-PortUp) -or $ForceRelaunch) {
+  if (Test-Path -LiteralPath $pauseFile) {
+    if ($Force -or $ForceRelaunch) { Set-DreamSkinPaused -Paused $false -StateRoot $root | Out-Null }
+    else {
+      # Keep the existing behaviour for background ticks: a paused skin is
+      # intentional, but CDP can still be left alone without rebuilding.
+      exit 0
+    }
+  }
+  $now = Get-Date
+  $codexProcesses = @(Get-CodexProcesses)
+  $codexAge = Get-OldestCodexProcessAge -Processes $codexProcesses
+  if ($ForceRelaunch) {
+    $shouldRebuild = $true
+    $forceRelaunchNow = $true
+  } elseif ($codexProcesses.Count -gt 0 -and $codexAge -ge $startupGraceSeconds) {
+    # A Codex update or an external launcher often restarts it with no CDP flag.
+    $shouldRebuild = $true
+  } elseif ($codexProcesses.Count -gt 0) {
+    # Process just started: give it a few seconds to open its CDP port itself.
+    if ($Force) {
+      $graceDeadline = (Get-Date).AddSeconds(8)
+      while (-not (Test-PortUp) -and (Get-Date) -lt $graceDeadline) { Start-Sleep -Milliseconds 500 }
+    }
+    if (-not (Test-PortUp)) {
+      $shouldRebuild = $true
+      $forceRelaunchNow = $true
+    }
+  } else {
+    $absentSince = $null
+    if (Test-Path -LiteralPath $absentSinceFile -PathType Leaf) {
+      try { $absentSince = [datetime]::Parse((Get-Content -LiteralPath $absentSinceFile -Raw).Trim()) } catch { $absentSince = $null }
+    }
+    if (-not $absentSince) {
+      try {
+        [System.IO.File]::WriteAllText($absentSinceFile, $now.ToString('o'), (New-Object System.Text.UTF8Encoding($false)))
+      } catch {}
+      Write-Log "no CDP endpoint on port $port and Codex is not running; will relaunch at ${relaunchAfterSeconds}s"
+    } else {
+      $absentFor = ($now - $absentSince).TotalSeconds
+      if ($absentFor -ge $relaunchAfterSeconds) {
+        $shouldRebuild = $true
+        $forceRelaunchNow = $true
+      }
+    }
+  }
+  if ($Force -and -not (Test-PortUp) -and -not $shouldRebuild) {
+    # Explicit user action never waits out timers.
+    $shouldRebuild = $true
+    $forceRelaunchNow = $true
+  }
+  if (-not $shouldRebuild -and -not (Test-PortUp)) {
+    # Background tick only: wait for the startup grace or absent timer to pass
+    # instead of starting an injector against a port that is not listening.
     exit 0
   }
-} else {
-  # Codex is up: forget any absence timer and clear the relaunch cooldown, so a
-  # future genuine outage is not delayed by a stale backoff from this session.
-  if (Test-Path -LiteralPath $absentSinceFile -PathType Leaf) {
-    try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+if ($shouldRebuild) {
+  # Only apply backoff when the previous attempt actually completed and failed.
+  # If only an in-progress marker exists (or only the legacy cooldown file from
+  # an interrupted run exists with no completed failure recorded), allow retry.
+  if (Test-RelaunchCooling) {
+    $coolingMsg = "relaunch on cooldown after a recent failed attempt; skipping"
+    Write-Log $coolingMsg
+    if ($Force) {
+      @{ ok = $false; code = 4; reason = $coolingMsg } | ConvertTo-Json -Compress
+      exit 4
+    }
+    exit 0
   }
-  if (Test-Path -LiteralPath $relaunchCooldownFile -PathType Leaf) {
-    try { Remove-Item -LiteralPath $relaunchCooldownFile -Force -ErrorAction SilentlyContinue } catch {}
+  if (-not (Invoke-CodexCdpRebuild -ForceRelaunchNow:$forceRelaunchNow)) {
+    $reason = if ($script:relaunchError) { $script:relaunchError } else { 'Codex CDP rebuild failed' }
+    try { Remove-Item -LiteralPath $relaunchInProgressFile -Force -ErrorAction SilentlyContinue } catch {}
+    if (-not (Test-PortUp)) {
+      Set-RelaunchCooldown
+      Write-EnsureFailure $reason 1
+    }
   }
+  Clear-RelaunchState
+  try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+# Once CDP is actually up, clear any stale cooldown/absence markers so the next
+# outage is never delayed by an old failure record.
+if ((Test-PortUp) -and -not $ForceRelaunch) {
+  Clear-RelaunchState
+  try { Remove-Item -LiteralPath $absentSinceFile -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+# Manual "Apply again" unpauses the skin when CDP is already available.
+if ($Force -and (Test-PortUp)) {
+  try { Set-DreamSkinPaused -Paused $false -StateRoot $root | Out-Null } catch {}
 }
 
 # Step 2: start the injector against that browser id.
 $browserId = Get-BrowserIdWithRetry
 if (-not $browserId) {
-  Write-Log "no CDP browser id available yet; waiting for the next tick"
-  exit 0
+  Write-EnsureFailure "no CDP browser id available yet on port $port" 2
 }
 
 if (Test-DreamSkinRemoved $root) { exit 0 }
+if ((Test-InjectorRunning) -and (Test-InjectorIdentityCurrent)) {
+  if ($Force -or $ForceRelaunch) {
+    Write-Log "resume: CDP is up and injector is attached to the current browser; skin enabled"
+  }
+  if ($Force) {
+    @{ ok = $true; mode = 'cdp-live'; injectorStarted = $false; browserId = $browserId } | ConvertTo-Json -Compress
+  }
+  exit 0
+}
+
 if (Test-InjectorRunning) {
-  if (Test-InjectorIdentityCurrent) { exit 0 }
   Write-Log 'replacing the previous browser identity'
   Stop-Injector
 }
@@ -401,8 +534,7 @@ if (Test-InjectorRunning) {
 try {
   $node = (Get-DreamSkinNodeRuntime).Path
 } catch {
-  Write-Log "cannot start the injector: $($_.Exception.Message)"
-  exit 0
+  Write-EnsureFailure ("cannot start the injector: " + $_.Exception.Message) 5
 }
 
 $injectorLog = Join-Path $root 'injector-runtime.log'
@@ -435,9 +567,17 @@ try {
     -RedirectStandardOutput $injectorLog -RedirectStandardError $injectorErrLog
   Write-Log "started injector (node=$node browserId=$browserId)"
   Start-Sleep -Seconds 3
-  $null = Test-InjectorIdentityCurrent
+  $current = Test-InjectorIdentityCurrent
+  if ($Force -and -not $current) {
+    Write-EnsureFailure "injector failed to attach to the current browser id" 6
+  }
 } catch {
-  Write-Log "failed to start injector: $($_.Exception.Message)"
+  Write-EnsureFailure ("failed to start injector: " + $_.Exception.Message) 7
+}
+
+if ($Force) {
+  $mode = if ($shouldRebuild) { 'cdp-rebuilt' } else { 'cdp-attach' }
+  @{ ok = $true; mode = $mode; injectorStarted = $true; browserId = $browserId } | ConvertTo-Json -Compress
 }
 
 } finally {

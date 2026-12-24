@@ -19,7 +19,14 @@
 param(
   # The CDP port the skin's injector will look for. Bootstrap and the supervisor
   # pass the plugin's own value; the default matches it for a manual run.
-  [int]$Port = 9335
+  [int]$Port = 9335,
+  # Force CDP mode even when a local native.flag exists (used by the supervisor
+  # and manual resume, which specifically need the debugging endpoint).
+  [switch]$Cdp,
+  # Codex stays alive in the system tray on WM_CLOSE, so a long graceful wait
+  # never finishes and only delays recovery. Give it a short window to exit on
+  # its own before force-closing the remaining package processes.
+  [int]$GraceSeconds = 8
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,7 +45,7 @@ if (-not $PSBoundParameters.ContainsKey('Port')) {
 }
 
 $nativeFlag = Join-Path $PSScriptRoot 'native.flag'
-$native = Test-Path -LiteralPath $nativeFlag -PathType Leaf
+$native = (Test-Path -LiteralPath $nativeFlag -PathType Leaf) -and -not $Cdp
 $launchLog = Join-Path $PSScriptRoot 'launch.log'
 
 function Write-LaunchLog {
@@ -144,7 +151,8 @@ function Test-CodexCdpEndpoint {
 $closingCodex = $false
 $existingWindow = Get-CodexMainWindow
 $portOwnerPid = Get-CodexPortOwnerPid
-if ($portOwnerPid -gt 0 -or ($existingWindow -and (Test-CodexCdpEndpoint))) {
+$removedFlag = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'uninstalled.json') -PathType Leaf
+if ($portOwnerPid -gt 0 -or (Test-CodexCdpEndpoint)) {
   if ($existingWindow -and -not $env:CODEX_DREAM_SKIN_WORKER) {
     [Win32Window.Api]::ShowWindow($existingWindow.MainWindowHandle, 9) | Out-Null
     [Win32Window.Api]::SetForegroundWindow($existingWindow.MainWindowHandle) | Out-Null
@@ -152,18 +160,28 @@ if ($portOwnerPid -gt 0 -or ($existingWindow -and (Test-CodexCdpEndpoint))) {
   Write-LaunchLog "Codex already running with CDP on $Port"
   exit 0
 }
-if ($existingWindow) {
-  if ($native -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'uninstalled.json'))) { exit 0 }
-  Write-LaunchLog "Codex is running without CDP; closing it to relaunch with debugging on $Port"
+if ($removedFlag) {
+  Write-LaunchLog "plugin is uninstalled; leaving Codex alone"
+  exit 0
+}
+if ($native) {
+  Write-LaunchLog "native.flag is set; not relaunching for CDP"
+  exit 0
+}
+$anyCodex = @(Get-CodexPackageProcesses).Count -gt 0
+if ($anyCodex) {
   $closingCodex = $true
-  try { $existingWindow.CloseMainWindow() | Out-Null } catch {}
+  if ($existingWindow) {
+    Write-LaunchLog "Codex is running without CDP; closing it to relaunch with debugging on $Port"
+    try { $existingWindow.CloseMainWindow() | Out-Null } catch {}
+  } else {
+    Write-LaunchLog "Codex is running without a visible window or CDP; relaunching with debugging on $Port"
+  }
 }
 
-# A Codex update leaves a fully started process with no CDP flag. Waiting for
-# every child process to exit is only needed when WE asked it to close; when
-# the app is already settled and we are rebuilding it, a short wait is enough
-# for the profile lock to clear.
-$waitSeconds = if ($closingCodex) { 30 } else { 8 }
+# Give a graceful close a short window to finish; Codex's close-to-tray
+# behaviour means it often only hides the window, and we then force-close.
+$waitSeconds = if ($closingCodex) { [math]::Max(0, $GraceSeconds) } else { [math]::Min([math]::Max(0, $GraceSeconds), 8) }
 $waitStart = Get-Date
 $deadline = $waitStart.AddSeconds($waitSeconds)
 $loggedWait = $false
@@ -187,7 +205,6 @@ if (Get-CodexPackageProcesses) {
     exit 2
   }
 }
-if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'uninstalled.json')) { $native = $true }
 
 $exe = $null
 try {

@@ -119,9 +119,16 @@ The page header shows:
 | **Use** | Switches the theme immediately; Codex does not restart |
 | **Edit** | Changes name, appearance, task mode, safe area, focus point, and related settings |
 | **Delete** | Removes a local theme; the active theme must be switched out first |
-| **Apply skin** | Re-enables the theme after restoring the stock appearance |
+| **Apply skin** / **Apply again** | Re-injects the current theme; Codex is not restarted when it already runs with the debugging port |
 | **Restore stock appearance** | Temporarily removes all skin changes and returns Codex to its native UI |
 | **Refresh** | Reloads state and refreshes previews |
+
+**Apply skin** and **Apply again** first check how Codex was started:
+
+- Running with the debugging port (CDP): the plugin re-attaches the injector and applies the theme without restarting Codex.
+- Running without the debugging port: the plain instance is closed, Codex is started again in CDP mode, and the theme is applied afterwards. The page says a restart is needed and it takes about half a minute.
+
+The Codex status in the page header shows which case currently applies.
 
 ### Use the community market
 

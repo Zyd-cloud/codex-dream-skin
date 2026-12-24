@@ -54,7 +54,7 @@ const WORKER_DIR = path.join(STATE_ROOT, "workers");
 const MARKET_FILE = path.join(STATE_ROOT, "market.json");
 
 const SUPERVISE_MS = 15_000;
-const SUPERVISE_WATCHDOG_MS = 120_000;
+const SUPERVISE_WATCHDOG_MS = 150_000;
 const HEARTBEAT_MS = 10_000;
 const COMMAND_POLL_MS = 1_500;
 const STATE_REFRESH_MS = 30_000;
@@ -683,6 +683,7 @@ function buildState(statusOverride) {
     themes,
     codexRunning: Boolean(status.codexRunning),
     cdpUp: Boolean(status.cdpUp),
+    codexCdp: Boolean(status.codexCdp),
     injector: injectorCount > 0
       ? { count: injectorCount, fresh: Boolean(status.injectorFresh) }
       : null,
@@ -1120,9 +1121,11 @@ async function handle(request) {
         : { ok: true, message: "已恢复 Codex 官方外观", status: r.status };
     }
     case "resume": {
-      const r = control("resume", [], 120000, true);
+      // Resume either re-attaches the injector on an existing CDP Codex
+      // (seconds) or relaunches Codex with CDP first (up to ~2 minutes).
+      const r = control("resume", [], 300000, true);
       return r.ok === false ? { ok: false, error: r.error }
-        : { ok: true, message: "皮肤已重新应用", status: r.status };
+        : { ok: true, message: r.message || "皮肤已重新应用", status: r.status };
     }
     case "refresh": {
       const r = control("refresh-previews", [], 120000);
