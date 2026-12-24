@@ -347,7 +347,16 @@ if (-not (Test-PortUp)) {
     if (Test-DreamSkinRemoved $root) { exit 0 }
     $launcher = Join-Path $root 'launch-codex.ps1'
     if (Test-Path -LiteralPath $launcher -PathType Leaf) {
+      # A PowerShell script does not reliably update LASTEXITCODE on success.
+      # Clear stale native-command state before invoking the launcher so an
+      # explicit non-zero exit from the recovery path is the only failure.
+      $global:LASTEXITCODE = 0
       & $launcher -Port $port
+      $launcherExit = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+      if ($launcherExit -ne 0) {
+        Write-Log "Codex launcher failed with exit code $launcherExit"
+        exit 0
+      }
       Write-Log "Codex had been absent for $([math]::Round($absentFor))s; launched it through the launcher on port $port"
     } else {
       Start-Process -FilePath $exe -ArgumentList @('--remote-debugging-address=127.0.0.1', "--remote-debugging-port=$port")

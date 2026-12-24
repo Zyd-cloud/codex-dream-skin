@@ -74,6 +74,54 @@ function Get-CodexMainWindow {
   Get-CodexPackageProcesses | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
 }
 
+# A Store Codex instance can keep one or more ChatGPT.exe children alive after
+# its main window accepted WM_CLOSE. The old launcher treated those children
+# as a reason to abandon recovery forever. Keep the force-close operation
+# narrowly scoped to the installed OpenAI.Codex package and verify the process
+# identity again immediately before terminating it.
+function Stop-CodexPackageProcesses {
+  param(
+    [object[]]$Processes,
+    [string]$Reason = 'CDP recovery'
+  )
+  $stopped = 0
+  foreach ($candidate in @($Processes)) {
+    $processId = 0
+    try { $processId = [int]$candidate.Id } catch { try { $processId = [int]$candidate.ProcessId } catch {} }
+    if ($processId -le 0) { continue }
+    $current = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction SilentlyContinue
+    if (-not $current -or $current.ExecutablePath -notmatch '\\WindowsApps\\OpenAI\.Codex_[^\\]+\\app\\ChatGPT\.exe$') { continue }
+    $handle = Get-Process -Id $processId -ErrorAction SilentlyContinue
+    if (-not $handle) { continue }
+    try {
+      Write-LaunchLog "force-closing Codex pid $processId ($Reason)"
+      $handle.Kill()
+      $handle.WaitForExit(5000) | Out-Null
+      if ($handle.HasExited) { $stopped += 1 }
+    } catch {
+      Write-LaunchLog ("could not force-close Codex pid " + $processId + ": " + $_.Exception.Message)
+    } finally {
+      $handle.Dispose()
+    }
+  }
+  return $stopped
+}
+
+function Wait-CodexPackageProcessesGone {
+  param([int]$Seconds = 12)
+  $deadline = (Get-Date).AddSeconds($Seconds)
+  do {
+    $remaining = @(Get-CodexPackageProcesses)
+    if (-not $remaining) { return $true }
+    # An external launcher can replace a process while the old one exits. Keep
+    # recovery bounded, but clean each replacement that still belongs to the
+    # Codex package instead of mistaking it for a successful restart.
+    Stop-CodexPackageProcesses -Processes $remaining -Reason 'waiting for Codex to release its profile lock' | Out-Null
+    Start-Sleep -Milliseconds 350
+  } while ((Get-Date) -lt $deadline)
+  return (@(Get-CodexPackageProcesses).Count -eq 0)
+}
+
 function Get-CodexPortOwnerPid {
   try {
     $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
@@ -128,8 +176,16 @@ while ((Get-Date) -lt $deadline) {
   Start-Sleep -Milliseconds 400
 }
 if (Get-CodexPackageProcesses) {
-  Write-LaunchLog 'Codex is still running. Leaving it open.'
-  exit 0
+  $remaining = @(Get-CodexPackageProcesses)
+  $ids = ($remaining | ForEach-Object { $_.Id }) -join ','
+  Write-LaunchLog ("Codex did not close gracefully within " + $waitSeconds + "s (pid " + $ids + "); forcing a bounded CDP recovery")
+  Stop-CodexPackageProcesses -Processes $remaining -Reason 'graceful close timed out' | Out-Null
+  if (-not (Wait-CodexPackageProcessesGone -Seconds 12)) {
+    $still = @(Get-CodexPackageProcesses)
+    $stillIds = ($still | ForEach-Object { $_.Id }) -join ','
+    Write-LaunchLog "Codex still running after bounded force-close (pid $stillIds); cannot start CDP safely"
+    exit 2
+  }
 }
 if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'uninstalled.json')) { $native = $true }
 

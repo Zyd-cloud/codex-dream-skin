@@ -140,7 +140,10 @@ Codex may restart itself after an update without the debugging port the plugin n
 2. Rebuilds Codex immediately if an already-running Codex process has settled without a debugging port.
 3. Waits briefly if Codex is still starting.
 4. Starts Codex with the correct arguments.
-5. Replaces the injector when it is still bound to an obsolete browser identity, then reconnects.
+5. If the old instance does not exit during the graceful-close window, force-closes only processes belonging to the official Codex package, then starts the debugging instance.
+
+This applies only to the official Store build and waits for a normal close first. If an external window manager starts a plain Codex again, the plugin detects and cleans up that replacement before retrying the debugging launch.
+6. Replaces the injector when it is still bound to an obsolete browser identity, then reconnects.
 
 You normally do not need to restart Codex manually. The page may briefly show the injector as stale; it returns to normal automatically after recovery.
 
